@@ -21,9 +21,7 @@ Other flags: `LARP_VIEW_HEAP=uncapped` keeps the larger host view heap (the defa
 
 ## Patched vkd3d-proton (Linux, AMD RADV)
 
-On Linux the host D3D12 is vkd3d-proton. AMD cards on Mesa RADV need two patches to it, which `patches/` holds: `vkd3d-proton-wave32.patch` (caps `WaveLaneCountMax` to 32 when `VKD3D_FORCE_WAVE32=1`, so compute shaders are not dropped) and `dxil-spirv-typed-uav-coherence.patch` (marks typed UAV buffers coherent: without it the playable character's face is slack and twitchy on RADV). The release zip carries the prebuilt `d3d12.dll` and `d3d12core.dll` in `linux/vkd3d-proton/`, built from vkd3d-proton at `71cae091b065` (its `subprojects/dxil-spirv` at `b540c8a2484e`) with those two patches; vkd3d-proton is LGPL-2.1 (its `LICENSE` is beside the DLLs). To use them copy both DLLs next to `larp.exe` in `bin\` and start with `VKD3D_FORCE_WAVE32=1` and `VKD3D_CONFIG=dxr11,no_descriptor_heap`. Do not put them in a Windows package: there the system D3D12 is used.
-
-Test switches, all off by default and for debugging only: `LARP_F16_ROUND`, `LARP_DISPATCH_BARRIER`, `LARP_HEAP_PASS_EVERY_LIST`, `LARP_HEAP_UAV_WRITES`, `LARP_REFRESH_WHOLE`, `LARP_LOG_PROGRAMS=1` (log each program's first run and each pipeline the title creates).
+On Linux the host D3D12 is vkd3d-proton. AMD cards on Mesa RADV need two patches to it, which `patches/` holds: `vkd3d-proton-wave32.patch` (caps `WaveLaneCountMax` to 32 when `VKD3D_FORCE_WAVE32=1`, so compute shaders are not dropped) and `dxil-spirv-typed-uav-coherence.patch` (marks typed UAV buffers coherent: without it the playable character's face is slack and twitchy on RADV). The prebuilt `d3d12.dll` and `d3d12core.dll` are in this repository in `linux/vkd3d-proton/` (and in the release zip), built from vkd3d-proton at `71cae091b065` (its `subprojects/dxil-spirv` at `b540c8a2484e`) with those two patches; vkd3d-proton is LGPL-2.1 (its `LICENSE` is beside the DLLs). `run-linux.sh` installs them for you. By hand: copy both DLLs next to `larp.exe` and start with `VKD3D_FORCE_WAVE32=1` and `VKD3D_CONFIG=dxr11,no_descriptor_heap`. Do not use them on Windows: there the system D3D12 is used.
 
 ## Building on Linux (cross-compile for Windows, run under Proton)
 
@@ -33,17 +31,32 @@ Needs Rust with the `x86_64-pc-windows-msvc` target, `clang-cl`, `lld-link`, `ll
 
 The replacement shaders (`shaders/replace`) are compiled during the build with dxc (the DirectX Shader Compiler). `build-linux.sh` uses the one `DXC=/path/to/dxc` names, else one on the path, else downloads the pinned release into `deps/dxc` (checksum checked; `DXC_FETCH=0` downloads nothing). A plain `cargo build` fails with "dxc did not start: No such file or directory ... name the compiler in DXC" when there is none. If you cannot use dxc, unpack the release zip's `bin/shader-replace` into `target/shader-replace` first: the build then finds the compiled files newer than the sources and skips dxc.
 
-The result is `target/x86_64-pc-windows-msvc/release/larp.exe`. Run it with Wine or Proton the way the upstream instructions describe, with the switches above set. The first start builds every host pipeline (about 10 minutes, with a cache of tens of GB); later starts take seconds. Keep the cache directory (`LARP_CACHE_DIR`) between runs.
+The result is `target/x86_64-pc-windows-msvc/release/larp.exe`. Run it as described under Running on Linux below. The first start builds every host pipeline (about 10 minutes, with a cache of tens of GB); later starts take seconds. Keep the cache directory (`LARP_CACHE_DIR`) between runs.
 
 Known issue: phone audio does not work.
 
 ## Running on Linux
 
-This repository has no launcher of its own. The easiest way is larp-linux's `launch-linux.sh` (from the [larp-linux repository](https://radicle.network/nodes/iris.radicle.network/rad:z2tadPKSM3uTodtWFW6Fxwco7aksS), see its `README-LINUX.md`): it finds Proton, sets up the Wine prefix, installs the patched vkd3d-proton it ships (the same DLLs as in the release zip) and sets Wave32. Check out larp-linux, then from its folder:
+Download the release zip and this repository's `run-linux.sh` (or clone the repository), then run it:
 
-    GAME_DIR=/path/to/the/game LARP_EXE=/path/to/larp-villain/target/x86_64-pc-windows-msvc/release/larp.exe ./launch-linux.sh
+    ./run-linux.sh
 
-`LARP_EXE` names the build to run (or the release zip's `bin/larp.exe`, with its `shader-replace` folder beside it). The launcher clears every `LARP_*` variable of your shell, so the mods run with their defaults (all on); put a flag in the launcher's environment handling only if you edit it. Not tested here with this build; the vkd3d-proton step is what the face fix depends on.
+The first time it asks three questions and remembers the answers (in `~/.local/share/larp-villain/config`):
+
+1. **The game's folder**: the one that holds `game_scarlett_master.exe` (the files you supply; none are included here). A path with spaces is fine, quotes are optional.
+2. **The downloaded larp-villain**: the zip you downloaded, the unzipped folder, or its `larp.exe`. A zip is unpacked for you.
+
+3. **A native `d3dcompiler_47.dll`** (optional, Enter skips it): see Ray tracing below. Without one the lighting is degraded.
+
+After that `./run-linux.sh` starts the game without asking. To change an answer, edit that `config` file or delete it, or give it once in the environment: `GAME_DIR=/other/game LARP_VILLAIN=/path/to/larp-villain.zip ./run-linux.sh`.
+
+What it does: finds Proton (or `wine`), makes a Wine prefix on the first run, puts the DXVK `dxgi.dll` from your Proton next to `larp.exe` and installs the patched vkd3d-proton (from the release's `linux/vkd3d-proton`, else this repository's). Prefix, shader cache, saves and the log (`logs/play.log`) live in `~/.local/share/larp-villain` (`STATE_DIR` changes it). The first start builds every pipeline (about 10 minutes); keep the cache between runs.
+
+Environment options: `PROTON_DIR` (Proton's `files` folder, if it is not found by itself), `CONSOLE=series-s`, `INTRO=1` (play the intro), `FRAME_RATE=30|40|60`, `FORK=0` (skip the patched vkd3d-proton; the playable character's face is then slack and twitchy on AMD). `./run-linux.sh 120` stops after 120 seconds. Any `LARP_*` variable of your shell reaches the program, so `LARP_FIRST_PERSON=0 ./run-linux.sh` turns first person off.
+
+**Ray tracing needs a native `d3dcompiler_47.dll`.** Wine's own copy fails on some of the passes that set up host ray tracing, so without a native one ray tracing is off and the lighting is degraded. It is not shipped here (the Windows SDK licence is worded for Microsoft operating systems). Give the script a 64-bit Microsoft `d3dcompiler_47.dll` when it asks (or with `D3DCOMPILER_47=/path/to/d3dcompiler_47.dll ./run-linux.sh`; it is copied next to `larp.exe`), taking it from a Windows install or the Windows SDK as larp-linux's `README-LINUX.md` describes.
+
+**A build from source:** the script accepts a `larp.exe` path, but it also needs `shader-replace`, `SDL3.dll` and the VC runtime DLLs beside it. The easy way is to unzip the release, replace its `bin/larp.exe` and `bin/shader-replace` with yours (`target/shader-replace` from your build), and give the script that folder. Or use larp-linux's `launch-linux.sh` (from the [larp-linux repository](https://radicle.network/nodes/iris.radicle.network/rad:z2tadPKSM3uTodtWFW6Fxwco7aksS)) with `GAME_DIR=... LARP_EXE=/path/to/larp.exe`; it clears every `LARP_*` variable, so the mods run with their defaults.
 
 ## From GIMZZY's larp build
 

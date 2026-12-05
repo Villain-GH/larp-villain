@@ -1,4 +1,5 @@
 target/
 *.exe
 *.dll
+!linux/vkd3d-proton/*.dll
 deps/
