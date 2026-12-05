@@ -31,6 +31,8 @@ Needs Rust with the `x86_64-pc-windows-msvc` target, `clang-cl`, `lld-link`, `ll
 
     MSVC_SDK=/path/to/sysroot ./build-linux.sh
 
+The replacement shaders (`shaders/replace`) are compiled during the build with dxc (the DirectX Shader Compiler). `build-linux.sh` uses the one `DXC=/path/to/dxc` names, else one on the path, else downloads the pinned release into `deps/dxc` (checksum checked; `DXC_FETCH=0` downloads nothing). A plain `cargo build` fails with "dxc did not start: No such file or directory ... name the compiler in DXC" when there is none. If you cannot use dxc, unpack the release zip's `bin/shader-replace` into `target/shader-replace` first: the build then finds the compiled files newer than the sources and skips dxc.
+
 The result is `target/x86_64-pc-windows-msvc/release/larp.exe`. Run it with Wine or Proton the way the upstream instructions describe, with the switches above set. The first start builds every host pipeline (about 10 minutes, with a cache of tens of GB); later starts take seconds. Keep the cache directory (`LARP_CACHE_DIR`) between runs.
 
 Known issue: phone audio does not work.

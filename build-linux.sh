@@ -11,5 +11,22 @@ export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-C target-cpu=x86-64-v3 -C
 export CC_x86_64_pc_windows_msvc=clang-cl CXX_x86_64_pc_windows_msvc=clang-cl AR_x86_64_pc_windows_msvc=llvm-lib
 export CFLAGS_x86_64_pc_windows_msvc="--target=x86_64-pc-windows-msvc -Wno-unused-command-line-argument -fuse-ld=lld-link /winsysroot$sdk"
 export CXXFLAGS_x86_64_pc_windows_msvc="$CFLAGS_x86_64_pc_windows_msvc"
+
+# The replacement shaders are compiled at build time with dxc. Use the one DXC names, else one on the
+# path, else download the pinned release into deps/dxc (DXC_FETCH=0: download nothing).
+if [ -z "${DXC:-}" ] && ! command -v dxc >/dev/null 2>&1; then
+  dxc_dir=${DXC_DIR:-$root/deps/dxc}
+  dxc_sha=71ee050836a94a9086dd8dfae37c7aa82e7bec55743f4601c3c38d6fb648f005
+  if [ ! -x "$dxc_dir/bin/dxc" ]; then
+    [ "${DXC_FETCH:-1}" = 0 ] && { echo "no dxc: set DXC=/path/to/dxc"; exit 1; }
+    [ "$(uname -m)" = x86_64 ] || { echo "no prebuilt Linux dxc for $(uname -m): set DXC=/path/to/dxc"; exit 1; }
+    archive=$(mktemp)
+    curl -fL -o "$archive" https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/linux_dxc_2026_11_25.x86_x64.tar.gz
+    echo "$dxc_sha  $archive" | sha256sum -c - || { rm -f "$archive"; echo "dxc download did not match its checksum"; exit 1; }
+    mkdir -p "$dxc_dir" && tar -xzf "$archive" -C "$dxc_dir" && rm -f "$archive"
+  fi
+  export DXC=$dxc_dir/bin/dxc
+  export LD_LIBRARY_PATH=$dxc_dir/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+fi
 cd "$root"
 exec cargo "${1:-build}" --release -j "$(nproc)" -p larp
