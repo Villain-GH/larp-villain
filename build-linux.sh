@@ -3,6 +3,7 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")" && pwd)
 sdk=${MSVC_SDK:?set MSVC_SDK to the MSVC and Windows SDK sysroot}
+sdk=$(realpath "$sdk")   # the flags below need an absolute path
 [ -d "$sdk/VC" ] || { echo "no VC folder in $sdk"; exit 1; }
 export CARGO_BUILD_TARGET=x86_64-pc-windows-msvc
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$root/target}
