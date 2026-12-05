@@ -4,6 +4,8 @@
 
 The full larp build with first person, a speedometer (round dial with NOS and fuel or charge bars) and the Manual 6 gearbox built in, plus fixes for AMD cards. It is the exact tree that was built and played under Proton on AMD (RADV) with the Wine host. Everything below the line is the upstream README.
 
+![The speedometer dial with the NOS and fuel bars](docs/speedometer-dial.png)
+
 Each mod has a flag, an environment variable of the process that starts `larp.exe`. All three mods are on by default; set the flag to turn one off.
 
 | mod | on | off | default |
