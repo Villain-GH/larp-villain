@@ -1,3 +1,5 @@
+![The playable character at the mirror](docs/mirror.jpg)
+
 # larp-mods
 
 This is the larp tree with first person, a speedometer (round dial with NOS and fuel or charge bars) and the Manual 6 gearbox built in, plus fixes for AMD cards. It is the exact tree that was built and played under Proton on AMD (RADV) with the Wine host. Everything below the line is the upstream README.
