@@ -200,7 +200,7 @@ pub fn run(
     Ok(())
 }
 
-/// `LARP_KEYBOARD=1`: mouse look, and keyboard and mouse pictures in place of
+/// Unless `LARP_KEYBOARD=0`: mouse look, and keyboard and mouse pictures in place of
 /// the title's gamepad button prompts (both ported from Darner).
 fn keyboard_and_mouse(hash: &str, image: &larp_loader::LoadedImage) {
     use larp_core::pad::{PadControl, fallback_key};

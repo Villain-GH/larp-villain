@@ -2,17 +2,18 @@
 
 # larp-villain
 
-The full larp build with first person, a speedometer (round dial with NOS and fuel or charge bars) and the Manual 6 gearbox built in, plus fixes for AMD cards. It is the exact tree that was built and played under Proton on AMD (RADV) with the Wine host. Everything below the line is the upstream README.
+The full larp build with first person, a speedometer (round dial with NOS and fuel or charge bars), the Manual 6 gearbox, mouse and keyboard play, working TV and phone call audio and the water fix, plus fixes for AMD cards. It is the exact tree that was built and played under Proton on AMD (RADV) with the Wine host. Everything below the line is the upstream README.
 
 ![The speedometer dial with the NOS and fuel bars](docs/speedometer-dial.png)
 
-Each mod has a flag, an environment variable of the process that starts `larp.exe`. All three mods are on by default; set the flag to turn one off.
+Each mod has a flag, an environment variable of the process that starts `larp.exe`. All the mods are on by default; set the flag to turn one off.
 
 | mod | on | off | default |
 | --- | --- | --- | --- |
 | First person (View's fourth step) | unset, or `LARP_FIRST_PERSON=1` | `LARP_FIRST_PERSON=0` | on |
 | Speedometer | unset or `LARP_SPEEDOMETER=mph`; `kmh` for km/h | `LARP_SPEEDOMETER=off` | on, mph |
 | Manual 6 gearbox | unset: installed, starts automatic; B+X in game toggles manual; `LARP_MANUAL=1` starts in manual | `LARP_MANUAL=0` (or `off`) removes the hook | on |
+| Mouse and keyboard (mouse look, WASD, key pictures for the prompts; controls in `KEYBOARD.txt`) | unset, or `LARP_KEYBOARD=1` | `LARP_KEYBOARD=0` | on |
 
 Speedometer options: `LARP_SPEEDOMETER_SCALE=1.3` (size multiplier), `LARP_SPEEDOMETER_LAYOUT=dial|man6` (round dial, or the Manual 6 box), `LARP_SPEEDOMETER_DEMO=1` (show it on foot with made-up values).
 
@@ -36,7 +37,7 @@ Known issue: phone audio does not work.
 
 ## From GIMZZY's larp build
 
-Two fixes are taken from GIMZZY's larp build (GPL-3.0-or-later, see `NOTICE-GIMZZY.txt`, which also carries GIMZZY's attribution term; this is a modified version): **TV and phone call audio** (the audio DSP's convolution is computed on the CPU, `LARP_DSP_CONVOLVE=0` turns it off, `LARP_DSP_GAIN` sets its level, default 2) and the **water** tile-list fix (black blocks in the water reflection). The rest of that build (Streamline frame generation, mouse and keyboard) is not included.
+Taken from GIMZZY's larp build (GPL-3.0-or-later, see `NOTICE-GIMZZY.txt`, which also carries GIMZZY's attribution term; this is a modified version): **TV and phone call audio** (the audio DSP's convolution is computed on the CPU; `LARP_DSP_CONVOLVE=0` turns it off, `LARP_DSP_GAIN` sets its level, default 2), the **water** tile-list fix (black blocks in the water reflection), **mouse and keyboard** play (ported there from Darner, GPL-3.0), and **NVIDIA Streamline frame generation** (F10 > Frame generator > `streamline`, then restart; RTX cards only, off by default, needs the `bin\streamline` folder of GIMZZY's package, which is not included; not tested here). The optional third-party MFG Unlocker (`bin\mfg\MFGUnlocker.dll`) is not included either. F2 frees the mouse pointer.
 
 ## Credits
 

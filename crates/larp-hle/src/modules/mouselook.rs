@@ -1,5 +1,5 @@
 // Ported from Darner (GPL-3.0); GIMZZY - modified build, 2026-12-05
-//! Mouse and keyboard play (`LARP_KEYBOARD=1`): 1:1 mouse camera aiming and
+//! Mouse and keyboard play (on unless `LARP_KEYBOARD=0`): 1:1 mouse camera aiming and
 //! mouse buttons on top of the keyboard's stand-in gamepad.
 //!
 //! The camera part is Darner's native mouse hook (`mousehook.rs`), reduced to
@@ -44,7 +44,8 @@ static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 static WHEEL_HELD: AtomicBool = AtomicBool::new(false);
 static WHEEL: Mutex<(f32, f32)> = Mutex::new((0.0, 0.0));
 
-static ENABLED: LazyLock<bool> = LazyLock::new(|| std::env::var_os("LARP_KEYBOARD").is_some_and(|v| v == "1"));
+static ENABLED: LazyLock<bool> =
+    LazyLock::new(|| std::env::var_os("LARP_KEYBOARD").is_none_or(|v| !matches!(v.to_str().map(str::trim), Some("0" | "off" | "false" | "no"))));
 static SENS: LazyLock<f32> = LazyLock::new(|| {
     std::env::var("LARP_MOUSE_SENS")
         .ok()
