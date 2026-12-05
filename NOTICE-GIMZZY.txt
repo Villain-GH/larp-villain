@@ -1,0 +1,16 @@
+larp-villain is a modified version of larp. It includes material from GIMZZY's larp build.
+
+Material by GIMZZY, Copyright (C) 2026 GIMZZY, GPL-3.0-or-later (LICENSE), taken from GIMZZY's larp build:
+- the audio DSP convolution (TV and phone call sound): crates/larp-hle/src/modules/dsp.rs,
+  crates/larp-hle/src/modules/dsp/convolve.rs and the crates/larp-simd crate
+- the water fix: the two TV_GenerateTiles entries at the end of
+  crates/larp-shader/src/emit/by_hash/code.rs
+
+Additional term under section 7(b) of the GNU General Public License, from GIMZZY, for the material
+added by GIMZZY only: copies and modified versions must preserve the author attribution "GIMZZY" in
+that material and in the notices it displays. Modified versions must say that they are modified. This
+term does not apply to anyone else's work and takes away none of the license's freedoms.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even
+the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General
+Public License (LICENSE).

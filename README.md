@@ -34,6 +34,10 @@ The result is `target/x86_64-pc-windows-msvc/release/larp.exe`. Run it with Wine
 
 Known issue: phone audio does not work.
 
+## From GIMZZY's larp build
+
+Two fixes are taken from GIMZZY's larp build (GPL-3.0-or-later, see `NOTICE-GIMZZY.txt`, which also carries GIMZZY's attribution term; this is a modified version): **TV and phone call audio** (the audio DSP's convolution is computed on the CPU, `LARP_DSP_CONVOLVE=0` turns it off, `LARP_DSP_GAIN` sets its level, default 2) and the **water** tile-list fix (black blocks in the water reflection). The rest of that build (Streamline frame generation, mouse and keyboard) is not included.
+
 ## Credits
 
 Manual 6 gearbox: jackonick, GPL-3.0-or-later. Speedometer and first person: this fork. The rest as below.
