@@ -37,6 +37,14 @@ The result is `target/x86_64-pc-windows-msvc/release/larp.exe`. Run it with Wine
 
 Known issue: phone audio does not work.
 
+## Running on Linux
+
+This repository has no launcher of its own. The easiest way is larp-linux's `launch-linux.sh` (from the [larp-linux repository](https://radicle.network/nodes/iris.radicle.network/rad:z2tadPKSM3uTodtWFW6Fxwco7aksS), see its `README-LINUX.md`): it finds Proton, sets up the Wine prefix, installs the patched vkd3d-proton it ships (the same DLLs as in the release zip) and sets Wave32. Check out larp-linux, then from its folder:
+
+    GAME_DIR=/path/to/the/game LARP_EXE=/path/to/larp-villain/target/x86_64-pc-windows-msvc/release/larp.exe ./launch-linux.sh
+
+`LARP_EXE` names the build to run (or the release zip's `bin/larp.exe`, with its `shader-replace` folder beside it). The launcher clears every `LARP_*` variable of your shell, so the mods run with their defaults (all on); put a flag in the launcher's environment handling only if you edit it. Not tested here with this build; the vkd3d-proton step is what the face fix depends on.
+
 ## From GIMZZY's larp build
 
 Taken from GIMZZY's larp build (GPL-3.0-or-later, see `NOTICE-GIMZZY.txt`, which also carries GIMZZY's attribution term; this is a modified version): **TV and phone call audio** (the audio DSP's convolution is computed on the CPU; `LARP_DSP_CONVOLVE=0` turns it off, `LARP_DSP_GAIN` sets its level, default 2), the **water** tile-list fix (black blocks in the water reflection), **mouse and keyboard** play (ported there from Darner, GPL-3.0), and **NVIDIA Streamline frame generation** (F10 > Frame generator > `streamline`, then restart; RTX cards only, off by default, needs the `bin\streamline` folder of GIMZZY's package, which is not included; not tested here). The optional third-party MFG Unlocker (`bin\mfg\MFGUnlocker.dll`) is not included either. F2 frees the mouse pointer.
