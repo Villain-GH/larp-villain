@@ -18,6 +18,10 @@ Speedometer options: `LARP_SPEEDOMETER_SCALE=1.3` (size multiplier), `LARP_SPEED
 
 Other flags: `LARP_VIEW_HEAP=uncapped` keeps the larger host view heap (the default is the portable 1,000,000 views, which the replacement shaders need on AMD); `LARP_UPSCALER` and `LARP_FRAME_GENERATOR` are the F10 options (the frame generator defaults to `off`).
 
+## Patched vkd3d-proton (Linux, AMD RADV)
+
+On Linux the host D3D12 is vkd3d-proton. AMD cards on Mesa RADV need two patches to it, which `patches/` holds: `vkd3d-proton-wave32.patch` (caps `WaveLaneCountMax` to 32 when `VKD3D_FORCE_WAVE32=1`, so compute shaders are not dropped) and `dxil-spirv-typed-uav-coherence.patch` (marks typed UAV buffers coherent, which avoids face and skinning corruption on RADV). The release zip carries the prebuilt `d3d12.dll` and `d3d12core.dll` in `linux/vkd3d-proton/`, built from vkd3d-proton at `71cae091b065` (its `subprojects/dxil-spirv` at `b540c8a2484e`) with those two patches; vkd3d-proton is LGPL-2.1 (its `LICENSE` is beside the DLLs). To use them copy both DLLs next to `larp.exe` in `bin\` and start with `VKD3D_FORCE_WAVE32=1` and `VKD3D_CONFIG=dxr11,no_descriptor_heap`. Do not put them in a Windows package: there the system D3D12 is used.
+
 Test switches, all off by default and for debugging only: `LARP_F16_ROUND`, `LARP_DISPATCH_BARRIER`, `LARP_HEAP_PASS_EVERY_LIST`, `LARP_HEAP_UAV_WRITES`, `LARP_REFRESH_WHOLE`, `LARP_LOG_PROGRAMS=1` (log each program's first run and each pipeline the title creates).
 
 ## Building on Linux (cross-compile for Windows, run under Proton)
