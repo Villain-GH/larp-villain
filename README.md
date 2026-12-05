@@ -1,21 +1,20 @@
 ![The playable character at the mirror](docs/mirror.jpg)
 
-# larp-mods
+# larp-villain
 
-This is the larp tree with first person, a speedometer (round dial with NOS and fuel or charge bars) and the Manual 6 gearbox built in, plus fixes for AMD cards. It is the exact tree that was built and played under Proton on AMD (RADV) with the Wine host. Everything below the line is the upstream README.
+The full larp build with first person, a speedometer (round dial with NOS and fuel or charge bars) and the Manual 6 gearbox built in, plus fixes for AMD cards. It is the exact tree that was built and played under Proton on AMD (RADV) with the Wine host. Everything below the line is the upstream README.
 
-## Switches (environment variables of the process that starts `larp.exe`)
+Each mod has a flag, an environment variable of the process that starts `larp.exe`. With none set the title runs as stock, except that the Manual 6 hook is installed and idle until you toggle it in game.
 
-| variable | effect |
-| --- | --- |
-| `LARP_FIRST_PERSON=1` | first person as the fourth View step |
-| `LARP_SPEEDOMETER=1\|mph\|kmh` | speedometer, drawn aboard a vehicle |
-| `LARP_SPEEDOMETER_SCALE=1.3` | dial size multiplier |
-| `LARP_SPEEDOMETER_LAYOUT=dial\|man6` | round dial (default) or the Manual 6 box |
-| `LARP_SPEEDOMETER_DEMO=1` | show the dial on foot with made-up values |
-| `LARP_MANUAL=0` | switch the Manual 6 gearbox off |
-| `LARP_VIEW_HEAP=uncapped` | keep the larger host view heap (the default is the portable 1,000,000 views, which the replacement shaders need on AMD) |
-| `LARP_UPSCALER`, `LARP_FRAME_GENERATOR` | F10 options; the frame generator defaults to `off` |
+| mod | on | off | default |
+| --- | --- | --- | --- |
+| First person (View's fourth step) | `LARP_FIRST_PERSON=1` | unset, or `0` | off |
+| Speedometer | `LARP_SPEEDOMETER=mph` (or `kmh`, or `1` for mph) | unset, or `off` | off |
+| Manual 6 gearbox | in game: B+X toggles manual; `LARP_MANUAL=1` starts in manual | `LARP_MANUAL=0` (or `off`) removes the hook | installed, starts automatic |
+
+Speedometer options: `LARP_SPEEDOMETER_SCALE=1.3` (size multiplier), `LARP_SPEEDOMETER_LAYOUT=dial|man6` (round dial, or the Manual 6 box), `LARP_SPEEDOMETER_DEMO=1` (show it on foot with made-up values).
+
+Other flags: `LARP_VIEW_HEAP=uncapped` keeps the larger host view heap (the default is the portable 1,000,000 views, which the replacement shaders need on AMD); `LARP_UPSCALER` and `LARP_FRAME_GENERATOR` are the F10 options (the frame generator defaults to `off`).
 
 Test switches, all off by default and for debugging only: `LARP_F16_ROUND`, `LARP_DISPATCH_BARRIER`, `LARP_HEAP_PASS_EVERY_LIST`, `LARP_HEAP_UAV_WRITES`, `LARP_REFRESH_WHOLE`, `LARP_LOG_PROGRAMS=1` (log each program's first run and each pipeline the title creates).
 
