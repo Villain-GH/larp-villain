@@ -1,0 +1,68 @@
+# larp-mods
+
+This is the larp tree with first person, a speedometer (round dial with NOS and fuel or charge bars) and the Manual 6 gearbox built in, plus fixes for AMD cards. It is the exact tree that was built and played under Proton on AMD (RADV) with the Wine host. Everything below the line is the upstream README.
+
+## Switches (environment variables of the process that starts `larp.exe`)
+
+| variable | effect |
+| --- | --- |
+| `LARP_FIRST_PERSON=1` | first person as the fourth View step |
+| `LARP_SPEEDOMETER=1\|mph\|kmh` | speedometer, drawn aboard a vehicle |
+| `LARP_SPEEDOMETER_SCALE=1.3` | dial size multiplier |
+| `LARP_SPEEDOMETER_LAYOUT=dial\|man6` | round dial (default) or the Manual 6 box |
+| `LARP_SPEEDOMETER_DEMO=1` | show the dial on foot with made-up values |
+| `LARP_MANUAL=0` | switch the Manual 6 gearbox off |
+| `LARP_VIEW_HEAP=uncapped` | keep the larger host view heap (the default is the portable 1,000,000 views, which the replacement shaders need on AMD) |
+| `LARP_UPSCALER`, `LARP_FRAME_GENERATOR` | F10 options; the frame generator defaults to `off` |
+
+Test switches, all off by default and for debugging only: `LARP_F16_ROUND`, `LARP_DISPATCH_BARRIER`, `LARP_HEAP_PASS_EVERY_LIST`, `LARP_HEAP_UAV_WRITES`, `LARP_REFRESH_WHOLE`, `LARP_LOG_PROGRAMS=1` (log each program's first run and each pipeline the title creates).
+
+## Building on Linux (cross-compile for Windows, run under Proton)
+
+Needs Rust with the `x86_64-pc-windows-msvc` target, `clang-cl`, `lld-link`, `llvm-lib` and an MSVC plus Windows SDK sysroot. `build-linux.sh` does the build:
+
+    MSVC_SDK=/path/to/sysroot ./build-linux.sh
+
+The result is `target/x86_64-pc-windows-msvc/release/larp.exe`. Run it with Wine or Proton the way the upstream instructions describe, with the switches above set. The first start builds every host pipeline (about 10 minutes, with a cache of tens of GB); later starts take seconds. Keep the cache directory (`LARP_CACHE_DIR`) between runs.
+
+Known issue: phone audio does not work.
+
+## Credits
+
+Manual 6 gearbox: jackonick, GPL-3.0-or-later. Speedometer and first person: this fork. The rest as below.
+
+---
+
+# larp
+
+A modified version of [VIctory](https://github.com/Marvisak/VIctory), a
+compatibility layer that runs an Xbox Series title natively on Windows from
+files the user supplies.
+
+**This repository contains no game files, code or assets.** You need your own
+copy of the game. It is not affiliated with or endorsed by the game's
+developer or publisher.
+
+## Credits
+
+- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its
+  contributors is the base of everything here. Licensed GPL-3.0-or-later; so
+  is this fork.
+- **[XCL](https://github.com/ivall/xcl)** by ivall and its contributors
+  (GPL-2.0-only) was used as a reference for how the same title behaves under
+  another layer. Fixes inspired by it were written anew in VIctory's code.
+
+## Building
+
+Requirements: Windows 10/11 x64, Rust (pinned in `rust-toolchain.toml`), a
+C++17 compiler, and `dxc` (the one `DXC` names, else the newest of the Windows
+Kits, else `dxc` on the path).
+
+```powershell
+cargo build --release -p larp
+target\release\larp.exe run <game dir>\<the title's exe> --execute
+```
+
+## License
+
+GPL-3.0-or-later. See [LICENSE](LICENSE).
