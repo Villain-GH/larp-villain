@@ -19,6 +19,7 @@ pub mod gameinput;
 pub mod kernel;
 pub mod lifecycle;
 pub mod media;
+pub mod mouselook;
 pub mod net;
 pub mod placement;
 pub mod speech;

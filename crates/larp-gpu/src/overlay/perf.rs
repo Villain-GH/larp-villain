@@ -1,3 +1,4 @@
+// GIMZZY - modified build, 2026-12-05
 //! The performance panel, in the output's top left corner
 //! ([`super::show_in_corner`]): the title's frame rate and frame time over
 //! the last second (with the rate frame generation presents at, while it
@@ -290,7 +291,16 @@ mod sampler {
             let each = crate::dlssfg::generated_each();
             let shown = match (self.presents.front(), self.presents.back()) {
                 (Some(&(t0, c0)), Some(&(t1, c1))) if each > 0 && t1 > t0 => {
-                    Some((c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64())
+                    let rate = (c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64();
+                    // Streamline's swap chain is given one present per frame
+                    // of the title and shows the generated ones itself: what
+                    // the driver says it showed for each.
+                    Some(match crate::dlssfg::running() {
+                        Some(crate::dlssfg::Generator::Streamline) => {
+                            rate * f64::from(match crate::streamline::shown_each() { 0 => each + 1, shown => shown })
+                        }
+                        _ => rate,
+                    })
                 }
                 _ => None,
             };

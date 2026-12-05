@@ -1,3 +1,4 @@
+// GIMZZY - modified build, 2026-12-05
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -150,6 +151,7 @@ pub fn run(
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
+    keyboard_and_mouse(&hash, &image);
     crate::hooks::rain_height_range(&hash, image.base());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
@@ -196,6 +198,45 @@ pub fn run(
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");
     Ok(())
+}
+
+/// `LARP_KEYBOARD=1`: mouse look, and keyboard and mouse pictures in place of
+/// the title's gamepad button prompts (both ported from Darner).
+fn keyboard_and_mouse(hash: &str, image: &larp_loader::LoadedImage) {
+    use larp_core::pad::{PadControl, fallback_key};
+    use larp_game::prompts;
+    if !larp_hle::modules::mouselook::enabled() {
+        return;
+    }
+    // The one executable whose offsets these are.
+    if !hash.eq_ignore_ascii_case("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93") {
+        println!("mouse          not this build of the title: no mouse look or key prompts");
+        return;
+    }
+    // The keys of the stand-in pad, with the mouse's buttons first where they do the same.
+    let keys = PadControl::ALL
+        .iter()
+        .map(|&control| {
+            let key = match control {
+                PadControl::RightTrigger => 0x01,
+                PadControl::LeftTrigger => 0x02,
+                other => fallback_key(other),
+            };
+            (control, vec![key])
+        })
+        .collect();
+    prompts::use_bound_keys(keys);
+    let offsets = prompts::HookOffsets {
+        movie_address_builder: prompts::PointerOffset(0x62f_3388),
+        string_assign: prompts::CodeOffset(0xeb_ba60),
+    };
+    // SAFETY: the executable's hash matched, imports are bound and no title thread runs yet.
+    match unsafe { prompts::hook::install(image, offsets, prompts::Style::KeyCaps) } {
+        Ok(()) => println!("prompts        keyboard and mouse: hook placed"),
+        Err(refused) => println!("prompts        gamepad pictures: {refused}"),
+    }
+    // SAFETY: as above.
+    unsafe { larp_hle::modules::mouselook::install(image.base()) };
 }
 
 /// The title's calls into the console's ray-tracing structure builder

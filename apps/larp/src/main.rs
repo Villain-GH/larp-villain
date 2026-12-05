@@ -142,6 +142,8 @@ enum Console {
 
 fn main() -> Result<()> {
     larp_core::logging::init();
+    // GIMZZY: author notice (GPL-3.0 section 7(b), COPYRIGHT-GIMZZY.txt).
+    tracing::info!("start: GIMZZY build");
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
     let cli = Cli::parse();

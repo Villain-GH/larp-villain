@@ -1,3 +1,4 @@
+// GIMZZY - modified build, 2026-12-05
 //! The title's graphics settings the layer offers the player (the
 //! settings file and the menu over the game, `larp_hle::settings`):
 //! where each lies in the title's settings block, its type, the values
@@ -30,6 +31,10 @@ pub enum Target {
     /// The render size while an upscaler of ours answers the title's, as
     /// a part of the output size (`apps/larp` `fsr_render_size`).
     UpscalerScale,
+    /// GIMZZY: whether MFG Unlocker (someone else's mod) is loaded: 0 off, 1 on.
+    MfgUnlocker,
+    /// GIMZZY: the picture's window, borderless over its monitor (`larp_gpu::ask_fullscreen`): 0 off, 1 on.
+    Fullscreen,
     /// The driver's low latency mode (`larp_gpu::reflex`): 0 off, 1 on,
     /// 2 on with boost.
     Reflex,
@@ -64,6 +69,8 @@ impl Target {
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
             Target::Reflex => Some("on"),
+            Target::Fullscreen => Some("off"),
+            Target::MfgUnlocker => Some("on"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
@@ -81,7 +88,9 @@ impl Target {
             | Target::Sharpening
             | Target::FrameGeneration
             | Target::FrameGenerator
-            | Target::TextureDetail => false,
+            | Target::TextureDetail
+            | Target::Fullscreen
+            | Target::MfgUnlocker => false,
         }
     }
 }
@@ -277,9 +286,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
-        about: "Pictures generated between the title's frames: one, two or three to each (2x to 4x; FSR makes one). Needs DLSS or FSR upscaling.",
+        about: "Pictures generated between the title's frames: one to five to each (2x to 6x; FSR makes one, DLSS past 2x needs an RTX 50 card, or MFG Unlocker with the Streamline generator, and is held to what the driver gives). Needs DLSS or FSR upscaling.",
         target: Target::FrameGeneration,
-        choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0)],
+        choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0), c("5x", 4.0), c("6x", 5.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATION"),
     },
@@ -287,11 +296,31 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, or AMD FSR's. Either works with either upscaler. Off generates none, whatever the frame generation option says.",
+        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, or DLSS through NVIDIA Streamline (RTX cards only; set it, then restart). Either works with either upscaler. Off generates none, whatever the frame generation option says.",
         target: Target::FrameGenerator,
-        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("off", 3.0)],
+        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("streamline", 3.0), c("off", 4.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATOR"),
+    },
+    Setting {
+        key: "fullscreen",
+        page: Page::Picture,
+        label: "Fullscreen",
+        about: "A borderless window over the whole monitor. Alt+Enter also switches the window, without changing this setting.",
+        target: Target::Fullscreen,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_FULLSCREEN"),
+    },
+    Setting {
+        key: "mfg_unlocker",
+        page: Page::Picture,
+        label: "MFG Unlocker (RTX 20/30/40)",
+        about: "A third-party mod, not included: DLSS frame generation on RTX 20 and 30, and 3x or more on RTX 40. Put MFGUnlocker.dll in bin\\mfg, set Frame generator to streamline, then restart. Not supported by NVIDIA.",
+        target: Target::MfgUnlocker,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_MFG_UNLOCKER_SETTING"),
     },
     Setting {
         key: "reflex",

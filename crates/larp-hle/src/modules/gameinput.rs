@@ -68,24 +68,43 @@ const DEVICES: usize = PADS + 2;
 const HISTORY: usize = 32;
 const POLL: Duration = Duration::from_millis(8);
 
-/// The keyboard's stand-in gamepad (virtual key, button); README lists it.
-/// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
-const FALLBACK_BUTTONS: [(u8, u32); 14] = [
-    (0x1B, MENU), // Esc
-    (0x09, VIEW), // Tab
-    (0x0D, A),    // Enter
-    (0x08, B),    // Backspace
-    (b'X', X),
-    (b'Y', Y),
-    (0x26, UP), // arrows
+/// The keyboard's stand-in gamepad (virtual key, button), laid out as GTA's
+/// PC keys (GIMZZY). Left stick W/A/S/D, right stick I/J/K/L, G walks,
+/// triggers on the mouse buttons (or Z and X), Caps Lock: drive mode.
+const FALLBACK_BUTTONS: [(u8, u32); 18] = [
+    (0xA0, A),              // left Shift: sprint
+    (0x20, X),              // Space: jump
+    (b'F', Y),              // enter or leave a vehicle
+    (b'R', B),              // reload, melee
+    (b'Q', RIGHT_SHOULDER), // cover
+    (0x09, LEFT_SHOULDER),  // Tab: weapon wheel
+    (0xA2, LEFT_STICK),     // left Ctrl: crouch
+    (b'C', RIGHT_STICK),    // look behind
+    (b'E', RIGHT),          // interact
+    (b'V', VIEW),           // camera
+    (0x1B, MENU),           // Esc
+    (0x0D, A),              // Enter: menus
+    (0x08, B),              // Backspace: menus
+    (0x26, UP),             // arrows
     (0x28, DOWN),
     (0x25, LEFT),
     (0x27, RIGHT),
-    (b'Q', LEFT_SHOULDER),
-    (b'E', RIGHT_SHOULDER),
-    (b'F', LEFT_STICK),
     (b'H', RIGHT_STICK),
 ];
+
+/// Drive mode, switched by Caps Lock: W and S are the throttle and brake
+/// triggers, Space the handbrake, E the horn.
+static DRIVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn drive_switch(keys: &[KeyState]) -> bool {
+    static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let held = keys.iter().any(|k| k.virtual_key == 0x14);
+    if HELD.swap(held, Ordering::Relaxed) != held && held {
+        let on = !DRIVING.fetch_xor(true, Ordering::Relaxed);
+        println!("keyboard       drive mode {}", if on { "on" } else { "off" });
+    }
+    DRIVING.load(Ordering::Relaxed)
+}
 
 /// A gamepad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
 #[repr(C)]
@@ -197,25 +216,59 @@ trait Source: Send {
 type Rumbler = Box<dyn FnMut(usize, u16, u16) + Send>;
 
 fn fallback(keys: &[KeyState]) -> PadState {
-    let on = |vk: u8| {
+    pad_for(keys, drive_switch(keys))
+}
+
+fn pad_for(keys: &[KeyState], driving: bool) -> PadState {
+    let on = |vk: u8| -> f32 {
         if keys.iter().any(|k| k.virtual_key == vk) {
             1.0
         } else {
             0.0
         }
     };
+    let mut buttons = FALLBACK_BUTTONS
+        .iter()
+        .filter(|(vk, _)| on(*vk) != 0.0 && !(driving && matches!(*vk, 0x20 | b'E')))
+        .fold(0, |all, (_, bit)| all | bit);
+    if driving {
+        if on(0x20) != 0.0 {
+            buttons |= RIGHT_SHOULDER;
+        }
+        if on(b'E') != 0.0 {
+            buttons |= LEFT_STICK;
+        }
+    }
+    let walk = if on(b'G') != 0.0 { 0.45 } else { 1.0 };
+    let (w, s) = (on(b'W'), on(b'S'));
     PadState {
-        buttons: FALLBACK_BUTTONS
-            .iter()
-            .filter(|(vk, _)| on(*vk) != 0.0)
-            .fold(0, |all, (_, bit)| all | bit),
-        left_trigger: on(b'Z'),
-        right_trigger: on(b'C'),
-        left_x: on(b'D') - on(b'A'),
-        left_y: on(b'W') - on(b'S'),
+        buttons,
+        left_trigger: if driving { on(b'Z').max(s) } else { on(b'Z') },
+        right_trigger: if driving { on(b'X').max(w) } else { on(b'X') },
+        left_x: (on(b'D') - on(b'A')) * walk,
+        left_y: if driving { 0.0 } else { (w - s) * walk },
         right_x: on(b'L') - on(b'J'),
         right_y: on(b'I') - on(b'K'),
     }
+}
+
+/// The stand-in pad with the mouse's buttons (`super::mouselook`): left fires
+/// (right trigger), right aims, middle clicks the right stick.
+fn with_mouse(mut pad: PadState) -> PadState {
+    let mouse = super::mouselook::sample(pad.buttons & LEFT_SHOULDER != 0);
+    if mouse.right_trigger {
+        pad.right_trigger = 1.0;
+    }
+    if mouse.left_trigger {
+        pad.left_trigger = 1.0;
+    }
+    if mouse.right_stick_click {
+        pad.buttons |= RIGHT_STICK;
+    }
+    if let Some((x, y)) = mouse.wheel {
+        (pad.right_x, pad.right_y) = (x, y);
+    }
+    pad
 }
 
 /// A pad with the keyboard's stand-in state on top: its buttons added, and
@@ -317,7 +370,9 @@ fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<P
         }
     }
     let anything = !keys.is_empty() || pads.iter().flatten().any(PadState::pressed);
-    if menu::input(held, anything) {
+    let taken = menu::input(held, anything);
+    super::mouselook::menu_open(taken);
+    if taken {
         (pads.map(|p| p.map(|_| PadState::default())), Vec::new())
     } else {
         (pads, keys)
@@ -696,7 +751,24 @@ impl State {
         let any_pad = pads.iter().any(Option::is_some);
         // Until a host pad has pressed something: with a pad in the user's
         // hands the keyboard is a keyboard.
-        let typed = if HOST_PAD_USED.load(Ordering::Relaxed) { PadState::default() } else { fallback(&keys) };
+        let typed = if super::mouselook::enabled() {
+            with_mouse(fallback(&keys))
+        } else if HOST_PAD_USED.load(Ordering::Relaxed) {
+            PadState::default()
+        } else {
+            fallback(&keys)
+        };
+        // GIMZZY: button prompts follow what was last used; a controller
+        // connected at the start counts until a key or click.
+        static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let first = !STARTED.swap(true, Ordering::Relaxed);
+        if pads.iter().flatten().any(PadState::pressed) {
+            larp_game::prompts::use_controller_pictures(true);
+        } else if !keys.is_empty() || typed.pressed() {
+            larp_game::prompts::use_controller_pictures(false);
+        } else if first && any_pad {
+            larp_game::prompts::use_controller_pictures(true);
+        }
         // Manual 6 takes its shift taps and switch out of the real pads.
         let at = std::time::Instant::now();
         let mut brake = typed.left_trigger > BRAKE;

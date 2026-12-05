@@ -1,3 +1,4 @@
+// GIMZZY - modified build, 2026-12-05
 //! The host GPU: one D3D12 device, two queues (`crate::queues`: the title's
 //! graphics queue and the layer's own work on one, the title's compute
 //! queues on the other), and a window to present on.
@@ -1406,6 +1407,9 @@ fn create() -> windows::core::Result<Host> {
     // And NVIDIA's Aftermath takes no device made before it was enabled.
     #[cfg(feature = "aftermath")]
     crate::aftermath::enable();
+    // And Streamline, where its frame generation was chosen, takes the
+    // device and makes the graphics queue's proxy from it.
+    crate::streamline::init();
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
         // The debug layer under its switch, in every build: a fault that
@@ -1471,10 +1475,15 @@ fn create() -> windows::core::Result<Host> {
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
-        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-            ..Default::default()
-        })?;
+        // Through Streamline's proxy of the device where its frame
+        // generation runs (the native queue behind it, for all of ours).
+        let queue: ID3D12CommandQueue = match crate::streamline::device_made(&device) {
+            Some(native) => native,
+            None => device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })?,
+        };
         let compute: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
             Type: crate::queues::COMPUTE_TYPE,
             ..Default::default()
@@ -11719,6 +11728,12 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 
 const BUFFERS: u32 = 2;
 
+/// The swap chain's back buffers: one more than [`BUFFERS`] where
+/// Streamline's frame generation presents through it.
+pub(crate) fn buffers() -> u32 {
+    if crate::streamline::ready() || (crate::streamline::reflex_ready() && crate::streamline::wanted()) { BUFFERS + 1 } else { BUFFERS }
+}
+
 /// Whether the swap chain was made to present without waiting for the
 /// screen's refresh and with tearing allowed (the system says it can:
 /// `DXGI_FEATURE_PRESENT_ALLOW_TEARING`). A present that names it goes to the
@@ -12238,8 +12253,10 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | larp {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
-        let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
+        // GIMZZY: the title's own caption gives way to ours; the figures stay.
+        let _ = caption;
+        let text = format!("Americas | Larp, Gimzzy | {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+        let mut text: Vec<u16> = text.encode_utf16().collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
         // which may not pump for a while), so a thread of ours does it and
@@ -12341,7 +12358,7 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, swap_chain_flags())
+                    .ResizeBuffers(buffers(), width, height, format, swap_chain_flags())
             };
             match resized {
                 Ok(()) => {
@@ -12481,6 +12498,7 @@ impl Host {
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
                 }
+                crate::streamline::presented();
             }
             p.meter.frame(p.hwnd);
             #[cfg(feature = "diagnostics")]
@@ -12524,14 +12542,32 @@ impl Host {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: BUFFERS,
+                BufferCount: buffers(),
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
             };
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                .cast::<IDXGISwapChain3>()?;
+            // Through Streamline's proxies where its frame generation runs:
+            // its swap chain then shows the frames it generates.
+            let proxied = crate::streamline::swap_chain_factory(&factory).map(|(proxy, queue)| {
+                proxy
+                    .CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None)
+                    .and_then(|s| s.cast::<IDXGISwapChain3>())
+            });
+            let swap_chain = match proxied {
+                Some(Ok(swap_chain)) => {
+                    crate::streamline::swap_chain_made(true, None);
+                    swap_chain
+                }
+                made => {
+                    if let Some(Err(e)) = &made {
+                        crate::streamline::swap_chain_made(false, Some(e));
+                    }
+                    factory
+                        .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
+                        .cast::<IDXGISwapChain3>()?
+                }
+            };
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
             // its buffers are made again for the screen; ours follow the
@@ -12545,6 +12581,9 @@ impl Host {
                 tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
             }
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
+            if FULLSCREEN.load(Ordering::Acquire) {
+                send_fullscreen();
+            }
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(
@@ -13172,6 +13211,28 @@ extern "system" fn window_proc(
 /// a window of any size, so neither the copy into them nor frame
 /// generation (made for the picture's size) is told anything.
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
+    // GIMZZY: F2 frees the mouse pointer and shows it over the picture; F2 again leaves it to the window.
+    if hwnd as usize == SHOWN_IN.load(Ordering::Acquire) {
+        const VK_F2: usize = 0x71;
+        if message == WM_KEYDOWN && wparam == VK_F2 {
+            if lparam & (1 << 30) == 0 {
+                toggle_free_cursor();
+            }
+            return true;
+        }
+        if message == WM_SETCURSOR && FREE_CURSOR.load(Ordering::Acquire) {
+            show_arrow();
+            return true;
+        }
+    }
+    // GIMZZY: the menu's fullscreen setting, handed to the window's own thread.
+    if message == fullscreen_message() && hwnd as usize == SHOWN_IN.load(Ordering::Acquire) {
+        let is = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.hwnd == hwnd as usize);
+        if is != (wparam != 0) {
+            switch_borderless(HWND(hwnd));
+        }
+        return true;
+    }
     // Alt held: bit 29 of the key's flags.
     const ALT: isize = 1 << 29;
     // The key was already down: a repeat.
@@ -13191,6 +13252,67 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         switch_borderless(HWND(hwnd));
     }
     true
+}
+
+// GIMZZY: fullscreen from the settings menu.
+static FULLSCREEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn fullscreen_message() -> u32 {
+    static MESSAGE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    // SAFETY: registers a message name; the same number for the whole session.
+    *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(w!("larp.gimzzy.fullscreen")) })
+}
+
+/// Asks for the picture's window to cover its monitor, or not. Before there
+/// is a window the wish is kept and sent once there is one.
+pub fn ask_fullscreen(on: bool) {
+    FULLSCREEN.store(on, Ordering::Release);
+    send_fullscreen();
+}
+
+fn send_fullscreen() {
+    let hwnd = SHOWN_IN.load(Ordering::Acquire);
+    if hwnd == 0 {
+        return;
+    }
+    let on = FULLSCREEN.load(Ordering::Acquire);
+    tracing::info!(on, "fullscreen: asked of the window");
+    // SAFETY: posts a number to the picture's window; no pointers.
+    if let Err(e) = unsafe { PostMessageW(Some(HWND(hwnd as *mut _)), fullscreen_message(), WPARAM(usize::from(on)), LPARAM(0)) } {
+        tracing::warn!("fullscreen: the window was not told: {e}");
+    }
+}
+
+// GIMZZY: the mouse pointer, freed with F2.
+static FREE_CURSOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn show_arrow() {
+    // SAFETY: the system's own arrow, set for the pointer.
+    unsafe {
+        if let Ok(arrow) = LoadCursorW(None, IDC_ARROW) {
+            SetCursor(Some(arrow));
+        }
+    }
+}
+
+fn toggle_free_cursor() {
+    let free = !FREE_CURSOR.fetch_xor(true, Ordering::AcqRel);
+    // SAFETY: plain calls on the window's own thread.
+    unsafe {
+        if free {
+            let _ = ClipCursor(None);
+            // The count of ShowCursor calls, raised until the pointer shows.
+            for _ in 0..16 {
+                if ShowCursor(true) >= 0 {
+                    break;
+                }
+            }
+            show_arrow();
+        } else {
+            SetCursor(None);
+        }
+    }
+    tracing::info!(free, "mouse pointer: F2");
 }
 
 /// How a window was before [`switch_borderless`] made it cover its monitor.

@@ -394,6 +394,8 @@ fn show(s: &State) {
         "Up/Down move   Left/Right page   A/Enter change   B/Esc close   F10 hide"
     };
     rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
+    // GIMZZY: author notice (GPL-3.0 section 7(b), COPYRIGHT-GIMZZY.txt).
+    rows.push(row(Band::Plain, vec![span(1, "GIMZZY build", Tone::Dim)]));
     overlay::show(Panel {
         columns: COLUMNS,
         rows,

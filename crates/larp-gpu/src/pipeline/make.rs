@@ -833,7 +833,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// variant drew to the two six-target sets, which 6,924 of the listed
 /// creations do.
 fn listed() {
-    HOLD.store(true, Ordering::Relaxed);
+    HOLD.store(waits(), Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
         let list = super::created::list();
@@ -883,6 +883,18 @@ fn listed() {
     progress();
 }
 
+/// GIMZZY: whether the title waits for the pipelines (`LARP_PIPELINE_WAIT=0`: no,
+/// they are made while it plays).
+fn waits() -> bool {
+    static WAITS: OnceLock<bool> = OnceLock::new();
+    *WAITS.get_or_init(|| std::env::var_os("LARP_PIPELINE_WAIT").is_none_or(|v| v != "0"))
+}
+
+/// GIMZZY: with at most this many left and none finished for [`STUCK_AFTER`], the
+/// title is no longer made to wait for them (a compile that does not end).
+const STUCK_LEFT: u64 = 16;
+const STUCK_AFTER: Duration = Duration::from_secs(90);
+
 /// Whether [`listed`] has queued all it had.
 static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
 
@@ -921,12 +933,23 @@ static AT_PHASES: AtomicBool = AtomicBool::new(false);
 /// returns at once; in a first run the title stands on its loading screen
 /// until the batch is made, the count at the top ([`progress`]).
 pub fn wait_until_all_made() {
+    if !waits() {
+        return;
+    }
     let began = Instant::now();
     let waiting = WAITING.load(Ordering::Relaxed);
     feeder();
     AT_PHASES.store(true, Ordering::Relaxed);
+    let mut last = (FINISHED.load(Ordering::Relaxed), Instant::now());
     while WAITING.load(Ordering::Relaxed) > 0 {
         std::thread::sleep(Duration::from_millis(50));
+        let now = FINISHED.load(Ordering::Relaxed);
+        if now != last.0 {
+            last = (now, Instant::now());
+        } else if WAITING.load(Ordering::Relaxed) <= STUCK_LEFT && last.1.elapsed() >= STUCK_AFTER {
+            tracing::warn!(left = WAITING.load(Ordering::Relaxed), "pipelines: stuck, the title goes on without them");
+            break;
+        }
     }
     AT_PHASES.store(false, Ordering::Relaxed);
     tracing::info!(
@@ -960,9 +983,17 @@ fn progress() {
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64)> = None;
+        let mut last = (0, Instant::now());
         loop {
             std::thread::sleep(Duration::from_millis(250));
             let waiting = WAITING.load(Ordering::Relaxed);
+            let finished = FINISHED.load(Ordering::Relaxed);
+            if finished != last.0 {
+                last = (finished, Instant::now());
+            } else if HOLD.load(Ordering::Relaxed) && (1..=STUCK_LEFT).contains(&waiting) && last.1.elapsed() >= STUCK_AFTER {
+                HOLD.store(false, Ordering::Relaxed);
+                tracing::warn!(left = waiting, "pipelines: stuck, the title gets its input without them");
+            }
             let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);
             let of = made + waiting;
             let hold = HOLD.load(Ordering::Relaxed);
@@ -1177,18 +1208,36 @@ fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
         let mut running = false;
-        let workers = worker_count();
-        for i in 0..workers {
+        let in_play = worker_count();
+        // GIMZZY: one for every processor; those past `in_play` work only while the
+        // title waits at its menu.
+        let all = std::thread::available_parallelism().map_or(in_play, |n| n.get()).clamp(in_play, 32);
+        for i in 0..all {
             let spawned = std::thread::Builder::new()
                 .name(format!("larp-pipelines-{i}"))
-                .spawn(|| {
+                .spawn(move || {
                     // Below the title's own threads (loading, recording).
                     // SAFETY: a plain call on our own thread.
                     unsafe {
                         use windows::Win32::System::Threading::*;
                         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                     }
+                    let mut raised = false;
                     loop {
+                        let holding = holding_input();
+                        if i >= in_play && !holding {
+                            std::thread::sleep(Duration::from_millis(200));
+                            continue;
+                        }
+                        if holding != raised {
+                            raised = holding;
+                            // SAFETY: a plain call on our own thread.
+                            unsafe {
+                                use windows::Win32::System::Threading::*;
+                                let priority = if raised { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL };
+                                let _ = SetThreadPriority(GetCurrentThread(), priority);
+                            }
+                        }
                         let asked = Instant::now();
                         let p = next();
                         let began = Instant::now();

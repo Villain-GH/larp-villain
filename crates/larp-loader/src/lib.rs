@@ -28,6 +28,7 @@ pub mod first_person;
 mod hooks;
 pub mod prepare;
 mod after;
+pub mod callhook;
 mod relocate;
 mod replay;
 pub mod resolve;
@@ -57,7 +58,7 @@ pub use tls::title_tls_index;
 #[cfg(feature = "diagnostics")]
 pub use tls_watch::{TlsWatchCounts, tls_watch_counts};
 pub use windows::{
-    BindReport, LoadedImage, MissingImport, WithTitleDlls, load, load_title_dll, load_title_dlls,
+    BindReport, LoadedImage, MissingImport, SlotError, WithTitleDlls, load, load_title_dll, load_title_dlls,
 };
 
 /// `DLL_PROCESS_ATTACH`, for TLS callbacks.

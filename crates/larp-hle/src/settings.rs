@@ -1,3 +1,4 @@
+// GIMZZY - modified build, 2026-12-05
 //! The layer's settings for the title (`larp_game::settings`): the
 //! settings file beside the saves, the values it gives put into the
 //! title's settings blocks at the title's own points, and the menu over
@@ -175,7 +176,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t => t.parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v)),
         },
         // One of the option's own values, by its text.
-        Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::Reflex | Target::Fullscreen | Target::MfgUnlocker => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
         // to each frame, 3 two, 4 three.
         Target::FrameGeneration => match text.trim() {
@@ -183,6 +184,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "1" | "2" => Some(1.0),
             "3" => Some(2.0),
             "4" => Some(3.0),
+            "5" => Some(4.0),
+            "6" => Some(5.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // One of the title's sizes, by its text (`2560x1440`).
@@ -192,6 +195,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "0" => Some(0.0),
             "1" => Some(1.0),
             "2" => Some(2.0),
+            "3" if s.target == Target::FrameGenerator => Some(3.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
     };
@@ -214,6 +218,8 @@ fn ours(target: Target, value: Option<f64>) {
             Some(2.0) => Mode::Boost,
             _ => Mode::On,
         }),
+        Target::Fullscreen => larp_gpu::ask_fullscreen(value == Some(1.0)),
+        Target::MfgUnlocker => larp_gpu::dlss::allow_mfg_unlocker(value != Some(0.0)),
         Target::FrameGeneration => {
             larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
@@ -231,6 +237,8 @@ fn ours(target: Target, value: Option<f64>) {
 fn ours_status(target: Target) -> String {
     match target {
         Target::Reflex => larp_gpu::reflex::status(),
+        Target::Fullscreen => String::new(),
+        Target::MfgUnlocker => larp_gpu::dlss::mfg_unlocker_status(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
@@ -542,7 +550,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Sharpening
             | Target::FrameGeneration
             | Target::FrameGenerator
-            | Target::TextureDetail => None,
+            | Target::TextureDetail | Target::Fullscreen | Target::MfgUnlocker => None,
         }
     }
 }
@@ -578,7 +586,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Sharpening
             | Target::FrameGeneration
             | Target::FrameGenerator
-            | Target::TextureDetail => {}
+            | Target::TextureDetail | Target::Fullscreen | Target::MfgUnlocker => {}
         }
     }
 }

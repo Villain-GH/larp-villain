@@ -1,3 +1,4 @@
+// GIMZZY - modified build, 2026-12-05
 //! NVIDIA DLSS or AMD FSR in place of the title's FidelityFX upscaler
 //! (on by default; `LARP_UPSCALER=off` leaves the title as it is).
 //!
@@ -556,9 +557,55 @@ fn registry_text(key: &str, value: &str) -> Option<String> {
     Some(String::from_utf16_lossy(&buffer[..len]))
 }
 
+// GIMZZY: the settings menu's switch for the mod, and what the menu says of it.
+static MFG_ALLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static MFG_LOADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the mod may be loaded. Counts until the card is first asked about DLSS.
+pub fn allow_mfg_unlocker(on: bool) {
+    MFG_ALLOWED.store(on, std::sync::atomic::Ordering::Release);
+}
+
+pub fn mfg_unlocker_status() -> String {
+    use std::sync::atomic::Ordering::Acquire;
+    if MFG_LOADED.load(Acquire) {
+        if MFG_ALLOWED.load(Acquire) { "loaded".to_owned() } else { "loaded; off after a restart".to_owned() }
+    } else if std::env::var_os("LARP_MFG_UNLOCKER").is_none_or(|p| p.is_empty()) {
+        "not installed: put MFGUnlocker.dll in bin\\mfg".to_owned()
+    } else if MFG_ALLOWED.load(Acquire) {
+        "not loaded: restart".to_owned()
+    } else {
+        "off".to_owned()
+    }
+}
+
+/// Loads the mod DLL `LARP_MFG_UNLOCKER` names, before NGX's core: MFG
+/// Unlocker (someone else's, not part of this program), which has NGX offer
+/// more generated frames than NVIDIA does on the card.
+pub(crate) fn load_mfg_unlocker() {
+    if !MFG_ALLOWED.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let Some(path) = std::env::var_os("LARP_MFG_UNLOCKER").filter(|p| !p.is_empty()) else {
+            return;
+        };
+        let wide: Vec<u16> = std::os::windows::ffi::OsStrExt::encode_wide(path.as_os_str()).chain([0]).collect();
+        // SAFETY: a path ending in zero; loading it is what was asked for.
+        let module = unsafe { windows_sys::Win32::System::LibraryLoader::LoadLibraryW(wide.as_ptr()) };
+        if module.is_null() {
+            tracing::warn!(path = %std::path::Path::new(&path).display(), error = %std::io::Error::last_os_error(), "MFG unlocker: not loaded");
+        } else {
+            MFG_LOADED.store(true, std::sync::atomic::Ordering::Release);
+            tracing::info!(path = %std::path::Path::new(&path).display(), "MFG unlocker: loaded (a mod; NVIDIA does not support it)");
+        }
+    });
+}
 /// Loads NGX's core: from the registry's folders, else by name.
 fn load_core() -> Result<(usize, String), String> {
     use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+    load_mfg_unlocker();
     let mut tried = Vec::new();
     let named = core_folders().into_iter().map(|folder| format!(r"{}\_nvngx.dll", folder.trim_end_matches('\\')));
     for path in named.chain(["_nvngx.dll".to_owned(), "nvngx.dll".to_owned()]) {

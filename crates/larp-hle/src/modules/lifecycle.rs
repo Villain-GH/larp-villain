@@ -189,6 +189,12 @@ extern "system" fn window_proc(
     if larp_gpu::alt_enter(hwnd, message, wparam, lparam) {
         return 0;
     }
+    // No pointer over the picture while the mouse turns the camera.
+    if message == wm::WM_SETCURSOR && super::mouselook::captured() {
+        // SAFETY: no cursor, on the window's own thread.
+        unsafe { wm::SetCursor(std::ptr::null_mut()) };
+        return 1;
+    }
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe {
         let title = wm::GetPropW(hwnd, TITLE_PROC);

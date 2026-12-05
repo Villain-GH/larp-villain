@@ -1,3 +1,4 @@
+// GIMZZY - modified build, 2026-12-05
 //! Reflex (NVIDIA's low latency mode): the driver holds the title's update
 //! thread at the start of a game tick until the card can take the frame that
 //! tick makes, so the frame's input is read as late as it can be and no
@@ -114,7 +115,14 @@ enum Kind {
     PresentEnd = 5,
 }
 
-struct Api {
+/// Where the sleep and markers go: NVAPI, or Streamline's Reflex and PCL
+/// while Streamline is in (its frame generation sees only those).
+enum Api {
+    Nvapi(Nvapi),
+    Streamline,
+}
+
+struct Nvapi {
     /// The host device (it lives as long as the process), as NVAPI takes it.
     device: usize,
     set_sleep_mode: unsafe extern "C" fn(*mut c_void, *mut SleepMode) -> i32,
@@ -149,7 +157,7 @@ pub fn set(mode: Mode) {
 
 /// For the settings menu: how the mode stands now.
 pub fn status() -> String {
-    let wanted = WANTED.load(Relaxed);
+    let wanted = effective();
     if GIVEN.load(Relaxed) != wanted {
         return "Given to the driver at the title's next frame.".to_owned();
     }
@@ -163,11 +171,22 @@ pub fn status() -> String {
 /// The calls while the mode is on. A change of what is asked for is given
 /// to the driver first.
 fn api() -> Option<&'static Api> {
-    let wanted = WANTED.load(Relaxed);
+    let wanted = effective();
     if GIVEN.load(Relaxed) != wanted {
         give(wanted);
     }
     if ACTIVE.load(Relaxed) { API.get()?.as_ref().ok() } else { None }
+}
+
+/// The mode asked for; at least on while Streamline's frame generation is
+/// chosen, which works only with it.
+fn effective() -> u8 {
+    let wanted = WANTED.load(Relaxed);
+    if wanted == Mode::Off as u8 && crate::dlssfg::streamline_asked() && crate::streamline::reflex_ready() {
+        Mode::On as u8
+    } else {
+        wanted
+    }
 }
 
 /// Gives the mode asked for to the driver: one thread at a time.
@@ -189,7 +208,17 @@ fn give(wanted: u8) {
             }
             false
         }
-        Some(Ok(api)) => {
+        Some(Ok(Api::Streamline)) => {
+            let status = crate::streamline::reflex_mode(u32::from(wanted));
+            if status != 0 {
+                tracing::warn!(status, "Reflex: Streamline's slReflexSetOptions refused the mode");
+                false
+            } else {
+                tracing::info!(mode = wanted, "Reflex: low latency mode given through Streamline");
+                on
+            }
+        }
+        Some(Ok(Api::Nvapi(api))) => {
             let boost = wanted == Mode::Boost as u8;
             let mut mode = SleepMode {
                 version: version::<SleepMode>(),
@@ -224,6 +253,9 @@ fn give(wanted: u8) {
 }
 
 fn load() -> Result<Api, String> {
+    if crate::streamline::reflex_ready() {
+        return Ok(Api::Streamline);
+    }
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     let host = crate::host::host().ok_or("no host device")?;
     let name: Vec<u16> = "nvapi64.dll\0".encode_utf16().collect();
@@ -264,7 +296,7 @@ fn load() -> Result<Api, String> {
     if status != 0 {
         return Err(format!("NvAPI_Initialize: status {status}"));
     }
-    Ok(Api { device: host.device.as_raw() as usize, set_sleep_mode, sleep, marker })
+    Ok(Api::Nvapi(Nvapi { device: host.device.as_raw() as usize, set_sleep_mode, sleep, marker }))
 }
 
 /// The counter the frames' numbers come from (the first is 1).
@@ -318,6 +350,15 @@ static NOT_RUN: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 
 fn mark(api: &Api, frame: u64, kind: Kind) {
+    let api = match api {
+        Api::Streamline => {
+            if crate::streamline::reflex_marker(kind as u32, frame) != 0 {
+                REFUSED.fetch_add(1, Relaxed);
+            }
+            return;
+        }
+        Api::Nvapi(api) => api,
+    };
     let mut marker = Marker { version: version::<Marker>(), frame, kind: kind as u32, reserved0: 0, reserved: [0; 56] };
     // SAFETY: the host device and a structure of the version it names.
     if unsafe { (api.marker)(api.device as *mut c_void, &mut marker) } != 0 {
@@ -332,8 +373,13 @@ pub fn tick_begin() {
     {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
-        // SAFETY: the host device.
-        if unsafe { (api.sleep)(api.device as *mut c_void) } != 0 {
+        let status = match api {
+            // The sleep's token is the frame the tick is about to begin.
+            Api::Streamline => crate::streamline::reflex_sleep(LAST.load(Relaxed) + 1),
+            // SAFETY: the host device.
+            Api::Nvapi(api) => unsafe { (api.sleep)(api.device as *mut c_void) },
+        };
+        if status != 0 {
             REFUSED.fetch_add(1, Relaxed);
         }
         let slept = before.elapsed().as_micros() as u64;
@@ -409,11 +455,24 @@ pub(crate) fn present_begin() -> u64 {
     if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
     mark(api, frame, Kind::SubmitEnd);
     mark(api, frame, Kind::PresentStart);
+    PRESENTING.store(frame, Relaxed);
     frame
+}
+
+/// The frame being presented, from [`present_begin`] to [`present_end`];
+/// without the mode a number of its own, for Streamline's frame token.
+static PRESENTING: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn presenting() -> u64 {
+    match PRESENTING.load(Relaxed) {
+        0 => number(),
+        frame => frame,
+    }
 }
 
 /// The present [`present_begin`] opened has been made.
 pub(crate) fn present_end(frame: u64) {
+    PRESENTING.store(0, Relaxed);
     if frame != 0
         && let Some(api) = api()
     {
