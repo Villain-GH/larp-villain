@@ -174,7 +174,7 @@ pub fn run(
             larp_loader::ui_pool::Pool::Left(why) => println!("ui pool        not sized for {}x{}: {why}", out.0, out.1),
         }
     }
-    // First person as a fourth View step (LARP_FIRST_PERSON=1; off: the title is not touched).
+    // First person as a fourth View step (on unless LARP_FIRST_PERSON=0; off: the title is not touched).
     let size = image.info().size_of_image as usize;
     // SAFETY: the image stays mapped and nothing of it has run yet.
     unsafe { larp_loader::first_person::apply_asked(image.base(), size) };

@@ -4,13 +4,13 @@
 
 The full larp build with first person, a speedometer (round dial with NOS and fuel or charge bars) and the Manual 6 gearbox built in, plus fixes for AMD cards. It is the exact tree that was built and played under Proton on AMD (RADV) with the Wine host. Everything below the line is the upstream README.
 
-Each mod has a flag, an environment variable of the process that starts `larp.exe`. With none set the title runs as stock, except that the Manual 6 hook is installed and idle until you toggle it in game.
+Each mod has a flag, an environment variable of the process that starts `larp.exe`. All three mods are on by default; set the flag to turn one off.
 
 | mod | on | off | default |
 | --- | --- | --- | --- |
-| First person (View's fourth step) | `LARP_FIRST_PERSON=1` | unset, or `0` | off |
-| Speedometer | `LARP_SPEEDOMETER=mph` (or `kmh`, or `1` for mph) | unset, or `off` | off |
-| Manual 6 gearbox | in game: B+X toggles manual; `LARP_MANUAL=1` starts in manual | `LARP_MANUAL=0` (or `off`) removes the hook | installed, starts automatic |
+| First person (View's fourth step) | unset, or `LARP_FIRST_PERSON=1` | `LARP_FIRST_PERSON=0` | on |
+| Speedometer | unset or `LARP_SPEEDOMETER=mph`; `kmh` for km/h | `LARP_SPEEDOMETER=off` | on, mph |
+| Manual 6 gearbox | unset: installed, starts automatic; B+X in game toggles manual; `LARP_MANUAL=1` starts in manual | `LARP_MANUAL=0` (or `off`) removes the hook | on |
 
 Speedometer options: `LARP_SPEEDOMETER_SCALE=1.3` (size multiplier), `LARP_SPEEDOMETER_LAYOUT=dial|man6` (round dial, or the Manual 6 box), `LARP_SPEEDOMETER_DEMO=1` (show it on foot with made-up values).
 
