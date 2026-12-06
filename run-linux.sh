@@ -53,15 +53,23 @@ until [ -n "${EXE:-}" ] && [ -f "$EXE" ]; do
   LARP_VILLAIN=$(ask "The downloaded larp-villain (the zip, the unzipped folder, or larp.exe):")
   EXE=$(resolve_release "$LARP_VILLAIN")
 done
-# 3. A native 64-bit Microsoft d3dcompiler_47.dll, for host ray tracing (Enter to skip; "skip" is remembered).
+# 3. A native 64-bit Microsoft d3dcompiler_47.dll, for host ray tracing: a path, "download" (Microsoft's own, after you accept
+#    its licence), or Enter to skip ("skip" is remembered).
 BIN0=$(dirname "$EXE")
 if [ "${D3DCOMPILER_47:-}" != skip ] && [ ! -f "${D3DCOMPILER_47:-/nonexistent}" ] && [ ! -f "$BIN0/d3dcompiler_47.dll" ]; then
   if [ -t 0 ]; then
-    D3DCOMPILER_47=$(ask "Path to a native 64-bit d3dcompiler_47.dll (Enter to skip: ray tracing is then off and the lighting is degraded; see the README):")
-    until [ -z "$D3DCOMPILER_47" ] || [ -f "$D3DCOMPILER_47" ]; do
+    echo "Host ray tracing needs a native 64-bit Microsoft d3dcompiler_47.dll; without one it is off and the lighting is degraded."
+    D3DCOMPILER_47=$(ask "Its path, or 'download' to fetch it from Microsoft's Windows SDK package (you accept its licence), or Enter to skip:")
+    until [ -z "$D3DCOMPILER_47" ] || [ -f "$D3DCOMPILER_47" ] || [ "$D3DCOMPILER_47" = download ]; do
       say "no file $D3DCOMPILER_47"
-      D3DCOMPILER_47=$(ask "Path to d3dcompiler_47.dll (Enter to skip):")
+      D3DCOMPILER_47=$(ask "Path to d3dcompiler_47.dll, 'download', or Enter to skip:")
     done
+    if [ "$D3DCOMPILER_47" = download ]; then
+      getter=$HERE/get-d3dcompiler.sh
+      [ -x "$getter" ] || { say "get-d3dcompiler.sh is not next to this script; take it from the repository"; getter=; }
+      if [ -n "$getter" ] && "$getter" "$STATE/d3dcompiler_47.dll"; then D3DCOMPILER_47=$STATE/d3dcompiler_47.dll
+      else say "no d3dcompiler_47.dll downloaded"; D3DCOMPILER_47=skip; fi
+    fi
     [ -z "$D3DCOMPILER_47" ] && D3DCOMPILER_47=skip
   else
     D3DCOMPILER_47=skip

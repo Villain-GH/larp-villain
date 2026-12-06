@@ -46,7 +46,7 @@ The first time it asks three questions and remembers the answers (in `~/.local/s
 1. **The game's folder**: the one that holds `game_scarlett_master.exe` (the files you supply; none are included here). A path with spaces is fine, quotes are optional.
 2. **The downloaded larp-villain**: the zip you downloaded, the unzipped folder, or its `larp.exe`. A zip is unpacked for you.
 
-3. **A native `d3dcompiler_47.dll`** (optional, Enter skips it): see Ray tracing below. Without one the lighting is degraded.
+3. **A native `d3dcompiler_47.dll`**: a path to one, `download` to fetch Microsoft's from its Windows SDK package (you accept the licence first), or Enter to skip. See Ray tracing below; without one the lighting is degraded.
 
 After that `./run-linux.sh` starts the game without asking. To change an answer, edit that `config` file or delete it, or give it once in the environment: `GAME_DIR=/other/game LARP_VILLAIN=/path/to/larp-villain.zip ./run-linux.sh`.
 
@@ -54,7 +54,11 @@ What it does: finds Proton (or `wine`), makes a Wine prefix on the first run, pu
 
 Environment options: `PROTON_DIR` (Proton's `files` folder, if it is not found by itself), `CONSOLE=series-s`, `INTRO=1` (play the intro), `FRAME_RATE=30|40|60`, `FORK=0` (skip the patched vkd3d-proton; the playable character's face is then slack and twitchy on AMD). `./run-linux.sh 120` stops after 120 seconds. Any `LARP_*` variable of your shell reaches the program, so `LARP_FIRST_PERSON=0 ./run-linux.sh` turns first person off.
 
-**Ray tracing needs a native `d3dcompiler_47.dll`.** Wine's own copy fails on some of the passes that set up host ray tracing, so without a native one ray tracing is off and the lighting is degraded. It is not shipped here (the Windows SDK licence is worded for Microsoft operating systems). Give the script a 64-bit Microsoft `d3dcompiler_47.dll` when it asks (or with `D3DCOMPILER_47=/path/to/d3dcompiler_47.dll ./run-linux.sh`; it is copied next to `larp.exe`), taking it from a Windows install or the Windows SDK as larp-linux's `README-LINUX.md` describes.
+**Ray tracing needs a native `d3dcompiler_47.dll`.** Wine's own copy fails on some of the passes that set up host ray tracing, so without a native one ray tracing is off and the lighting is wrong. It is not shipped here: the Windows SDK licence is worded for programs that run on a Microsoft operating system, so whether it covers use under Wine is for you to judge. Three ways to get it:
+
+- Answer `download` when `run-linux.sh` asks (or run `./get-d3dcompiler.sh` yourself). It downloads Microsoft's Windows SDK package (about 160 MB, from nuget.org, checksum checked) after you type "I accept" to its [licence](https://aka.ms/WinSDKLicenseURL), takes the 64-bit `d3dcompiler_47.dll` out of it and keeps it in `~/.local/share/larp-villain`. `D3DCOMPILER_ACCEPT_LICENSE=1` accepts without the question.
+- Copy it from a Windows install (`C:\Windows\System32\D3DCompiler_47.dll`) or the Windows SDK (`bin/<version>/x64/d3dcompiler_47.dll`).
+- Give any 64-bit copy with `D3DCOMPILER_47=/path/to/d3dcompiler_47.dll ./run-linux.sh`; it is copied next to `larp.exe`.
 
 **A build from source:** the script accepts a `larp.exe` path, but it also needs `shader-replace`, `SDL3.dll` and the VC runtime DLLs beside it. The easy way is to unzip the release, replace its `bin/larp.exe` and `bin/shader-replace` with yours (`target/shader-replace` from your build), and give the script that folder. Or use larp-linux's `launch-linux.sh` (from the [larp-linux repository](https://radicle.network/nodes/iris.radicle.network/rad:z2tadPKSM3uTodtWFW6Fxwco7aksS)) with `GAME_DIR=... LARP_EXE=/path/to/larp.exe`; it clears every `LARP_*` variable, so the mods run with their defaults.
 
