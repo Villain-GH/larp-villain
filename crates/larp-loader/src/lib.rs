@@ -25,6 +25,7 @@ mod console_insn;
 mod crash;
 mod detour;
 pub mod first_person;
+pub mod phone_focus;
 mod hooks;
 pub mod prepare;
 mod after;

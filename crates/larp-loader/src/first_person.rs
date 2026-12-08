@@ -255,6 +255,14 @@ pub unsafe fn apply_asked(base: usize, size: usize) -> Option<Hooked> {
         Hooked::Done => {
             tracing::info!(site = %site, "first person (LARP_FIRST_PERSON): View's fourth step, by the title's own toggle");
             println!("first person: the title's toggle answers View after the farthest camera");
+            // The same build: the phone call's blur (`phone_focus`).
+            match crate::phone_focus::start(base, size) {
+                Ok(()) => println!("first person: the call keeps the world in focus"),
+                Err(why) => {
+                    tracing::warn!(why, "first person: the phone focus watch did not start");
+                    println!("first person: the call's focus not changed ({why})");
+                }
+            }
         }
         Hooked::Differs => {
             tracing::warn!(site = %site, "first person (LARP_FIRST_PERSON): not patched, the title's bytes are not the ones expected (another build?)");
