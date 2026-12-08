@@ -15,8 +15,6 @@ Each mod has a flag, an environment variable of the process that starts `larp.ex
 | Manual 6 gearbox | unset: installed, starts automatic; B+X in game toggles manual; `LARP_MANUAL=1` starts in manual | `LARP_MANUAL=0` (or `off`) removes the hook | on |
 | Mouse and keyboard (mouse look, WASD, key pictures for the prompts; controls in `KEYBOARD.txt`) | unset, or `LARP_KEYBOARD=1` | `LARP_KEYBOARD=0` | on |
 
-First person also keeps the world in focus during a phone call: with the phone at the face the title pulls its depth of field to about 12 cm and blurs everything, so while that is so the focus is made far (the phone's screen, up and ringing, keeps the title's focus). It goes with `LARP_FIRST_PERSON`, for this build of the title only.
-
 Speedometer options: `LARP_SPEEDOMETER_SCALE=1.3` (size multiplier), `LARP_SPEEDOMETER_LAYOUT=dial|man6` (round dial, or the Manual 6 box), `LARP_SPEEDOMETER_DEMO=1` (show it on foot with made-up values).
 
 Other flags: `LARP_VIEW_HEAP=uncapped` keeps the larger host view heap (the default is the portable 1,000,000 views, which the replacement shaders need on AMD); `LARP_UPSCALER` and `LARP_FRAME_GENERATOR` are the F10 options (the frame generator defaults to `off`).
