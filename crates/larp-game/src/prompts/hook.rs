@@ -90,6 +90,23 @@ static TITLE: OnceLock<Title> = OnceLock::new();
 /// until then.
 static STYLE: OnceLock<Style> = OnceLock::new();
 
+/// GIMZZY: whether the redrawn icon movie is served (F10 > Keyboard icons); on until said otherwise.
+static ICONS: AtomicBool = AtomicBool::new(true);
+
+/// Turns the key caps on or off for the movies the title loads from now on.
+pub fn set_icons(mode: u8) {
+    ICONS.store(mode != 0, std::sync::atomic::Ordering::Relaxed);
+    PLAYSTATION.store(mode == 2, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// GIMZZY: whether PlayStation symbols are asked for (read where the hook is placed).
+static PLAYSTATION: AtomicBool = AtomicBool::new(false);
+
+/// Whether the player asked for PlayStation button pictures.
+pub fn playstation_wanted() -> bool {
+    PLAYSTATION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether a movie has been answered with a copy yet, so that the first
 /// answer is logged.
 static SERVED: AtomicBool = AtomicBool::new(false);
@@ -406,10 +423,6 @@ fn served(memory: &InMemory) -> Option<&'static [u8]> {
 
 /// Answers a movie that loads the icon movie by name with our copy.
 fn serve(title: &Title, out: *mut UiString, name: UiString, memory: &InMemory) {
-    // GIMZZY: a controller in use keeps the title's own pictures.
-    if super::controller_pictures() {
-        return;
-    }
     let Some(movie) = served(memory) else {
         return;
     };
@@ -466,7 +479,11 @@ extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location
     match request {
         // SAFETY: the store has just read the movie into the bytes it names.
         Request::HandedOver => unsafe { keep(&memory) },
-        Request::LoadedByAMovie => serve(title, out, name, &memory),
+        Request::LoadedByAMovie => {
+            if ICONS.load(std::sync::atomic::Ordering::Relaxed) {
+                serve(title, out, name, &memory)
+            }
+        }
     }
 }
 

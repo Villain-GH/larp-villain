@@ -1,6 +1,6 @@
-//! `LARP_SPEEDOMETER=1` (or `mph`; `kmh` for km/h): a box in the bottom right
+//! On by default, mph (`LARP_SPEEDOMETER=kmh` for km/h; `0`, `false`, `no` or `off` turn it off): a box in the bottom right
 //! corner of the output (an overlay panel, [`crate::overlay`]), shown only
-//! while the player is in a vehicle. Off without the switch.
+//! while the player is in a vehicle.
 //!
 //! `LARP_SPEEDOMETER_LAYOUT=dial` (the default) draws a round dial
 //! ([`overlay::Dial`]): a rev counter (numbers in thousands, a red band from

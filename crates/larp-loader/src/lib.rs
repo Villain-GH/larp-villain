@@ -1,3 +1,4 @@
+// GIMZZY - modified build, 2026-12-05. SPDX-License-Identifier: GPL-3.0-or-later
 //! Runs a title's original x86-64 code natively, inside our process.
 //!
 //! Xbox Series X|S executables are x86-64 PE32+ images built for a Zen 2
@@ -21,35 +22,41 @@
 //!    point on a thread with the stack size the image asks for; from then
 //!    on, pass every thread start and end on to the attached images.
 
+pub mod callhook;
 mod console_insn;
+pub use console_insn::on_memory_query;
+#[cfg(windows)]
+pub use console_insn::patches_start;
 mod crash;
+mod crash_dump;
 mod detour;
 pub mod first_person;
+pub mod phone_focus;
 mod hooks;
+pub mod ps5_rumble;
+pub mod vehicle_notch;
 pub mod prepare;
 mod after;
-pub mod callhook;
 mod relocate;
 mod replay;
 pub mod resolve;
 mod stacks;
 mod threads;
 mod thunks;
-pub mod ui_pool;
 mod tls;
 #[cfg(feature = "diagnostics")]
 mod tls_watch;
 mod windows;
 
 pub use crash::{
-    locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
+    crash_lines_from, locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
 };
-pub use after::call_after;
+pub use after::{after_routine_panics, after_unpaired, call_after};
 pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, replace};
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use relocate::{MoveError, Moved, function_ends, move_data};
 pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed};
-pub use hooks::watchdog_heartbeat;
+pub use hooks::{watchdog_heartbeat, watchdog_quit_flag};
 pub use resolve::{ImportResolver, Provenance, Resolution};
 pub use stacks::{dump_stacks, dump_stacks_on_schedule};
 pub use threads::disable_thread_calls;

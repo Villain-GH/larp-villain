@@ -1,4 +1,3 @@
-// GIMZZY - modified build, 2026-12-05
 //! The performance panel, in the output's top left corner
 //! ([`super::show_in_corner`]): the title's frame rate and frame time over
 //! the last second (with the rate frame generation presents at, while it
@@ -37,13 +36,19 @@ fn toggles() -> u32 {
     TOGGLES.load(Ordering::Acquire)
 }
 
-/// Shows the panel if it is hidden, hides it if it shows.
+/// [`TOGGLES`] modulo this says what shows: 0 nothing, 1 the whole panel,
+/// 2 the compact one.
+const STATES: u32 = 3;
+const HIDDEN: u32 = 0;
+const COMPACT: u32 = 2;
+
+/// Steps the panel: hidden, whole, compact, hidden.
 pub fn toggle() {
     toggles();
     // Under the sampler's lock, so that a panel being made as it is hidden
     // is not shown after.
     let _sampler = sampler::lock();
-    if TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1) % 2 == 0 {
+    if TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1) % STATES == HIDDEN {
         super::hide_corner();
     }
 }
@@ -55,6 +60,12 @@ static PRESENTS: AtomicU64 = AtomicU64::new(0);
 /// A swap chain present was made.
 pub(crate) fn presented() {
     PRESENTS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Frames shown by a present beyond the one it was given: those Streamline's
+/// frame generation adds to it.
+pub(crate) fn presented_more(n: u64) {
+    PRESENTS.fetch_add(n, Ordering::Relaxed);
 }
 
 /// The frame line's figures of its last second, as f32 bits (NaN before
@@ -78,7 +89,7 @@ mod sampler {
 
     use super::super::{Band, Panel, Row, Span, Tone};
     use crate::hostmem::{Place, Pool};
-    use super::{BUSY, COPIED, Ordering, PRESENTS, TOGGLES, toggles};
+    use super::{BUSY, COMPACT, COPIED, HIDDEN, Ordering, PRESENTS, STATES, TOGGLES, toggles};
 
     /// The panel's width in characters. The graph has a bar for each three
     /// pixels of it before scaling ([`GRAPH`] frames).
@@ -121,12 +132,12 @@ mod sampler {
     /// One of the title's frames reached the host's present (on either
     /// path).
     pub(crate) fn frame() {
-        if toggles() % 2 == 0 {
+        if toggles() % STATES == HIDDEN {
             return;
         }
         let mut held = lock();
         let t = TOGGLES.load(Ordering::Acquire);
-        if t % 2 == 0 {
+        if t % STATES == HIDDEN {
             return;
         }
         let now = Instant::now();
@@ -291,16 +302,7 @@ mod sampler {
             let each = crate::dlssfg::generated_each();
             let shown = match (self.presents.front(), self.presents.back()) {
                 (Some(&(t0, c0)), Some(&(t1, c1))) if each > 0 && t1 > t0 => {
-                    let rate = (c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64();
-                    // Streamline's swap chain is given one present per frame
-                    // of the title and shows the generated ones itself: what
-                    // the driver says it showed for each.
-                    Some(match crate::dlssfg::running() {
-                        Some(crate::dlssfg::Generator::Streamline) => {
-                            rate * f64::from(match crate::streamline::shown_each() { 0 => each + 1, shown => shown })
-                        }
-                        _ => rate,
-                    })
+                    Some((c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64())
                 }
                 _ => None,
             };
@@ -310,6 +312,24 @@ mod sampler {
                     break;
                 }
                 (n, sum) = (n + 1, sum + ms);
+            }
+            // Compact: the title's own rate, and the rate shown with frame
+            // generation's frames.
+            if self.toggles % STATES == COMPACT {
+                const NARROW: u16 = 12;
+                let row = |label: &str, value: String, tone: Tone| {
+                    let at = NARROW.saturating_sub(value.chars().count() as u16);
+                    Row { band: Band::Plain, spans: vec![span(0, label, Tone::Dim), span(at, value, tone)] }
+                };
+                let native = if n > 0 { format!("{:.0}", n as f32 * 1000.0 / sum) } else { "-".to_string() };
+                let generated = match shown {
+                    Some(shown) => format!("{shown:.0}"),
+                    None if each > 0 => "-".to_string(),
+                    None => "off".to_string(),
+                };
+                let name = Row { band: Band::Plain, spans: vec![span(0, "GIMZZY V4", Tone::Value)] };
+                let rows = vec![name, row("FPS", native, Tone::Value), row("FG FPS", generated, Tone::Rgb(GENERATED))];
+                return Panel { columns: NARROW, rows };
             }
             let longest = self.times.iter().copied().fold(0.0f32, f32::max);
             let mut head = Vec::new();
@@ -372,13 +392,16 @@ mod sampler {
             if !busy.is_nan() {
                 rows.push(line("GPU", format!("{busy:.0}%  {copied:.0} MB/frame"), Tone::Value));
             }
-            // Memory: the process's private memory in the PC's physical
-            // memory (`crate::host::private_resident`); the card's own memory in
+            // Memory: the process's committed private memory, labelled
+            // Commit, not RAM: it counts pages committed whether in the PC's
+            // physical memory or not, so it reads above the resident figure
+            // (`crate::host::private_bytes`: one counter, no walk of the
+            // working set on the present thread); the card's own memory in
             // use, the target the layer aims to stay under
             // (`crate::cardmem`) and the budget, then that memory by the
             // layer's pools ([`memory`]); and the PC's memory shared with
             // the card once it is used.
-            rows.push(line("RAM", format!("{:.1} GB", gb(crate::host::private_resident())), Tone::Value));
+            rows.push(line("Commit", format!("{:.1} GB", gb(crate::host::private_bytes())), Tone::Value));
             if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) {
                 let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Fixed } else { Tone::Value };
                 let target = crate::cardmem::figures().map_or(g[0][0], |f| f.target());
@@ -396,6 +419,7 @@ mod sampler {
             if waiting > 0 {
                 rows.push(line("compiling", format!("{making} now, {} queued", waiting.saturating_sub(making)), Tone::Fixed));
             }
+            rows.push(line("GIMZZY", "V4".to_string(), Tone::Dim));
             Panel { columns: COLUMNS, rows }
         }
     }

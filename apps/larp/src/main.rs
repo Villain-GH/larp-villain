@@ -1,3 +1,4 @@
+// GIMZZY - modified build, 2026-12-05. SPDX-License-Identifier: GPL-3.0-or-later
 //! `larp`: the command-line front end.
 //!
 //! Every command reads the user's own files and writes only to stdout or to
@@ -6,6 +7,9 @@
 mod agility;
 mod census;
 mod copyback;
+mod defaults;
+mod display_mode;
+mod effects;
 mod heap_events;
 mod hooks;
 mod inspect;
@@ -15,6 +19,7 @@ mod run;
 mod shader;
 mod subrender;
 mod translate;
+mod weather;
 
 use std::path::PathBuf;
 
@@ -126,6 +131,10 @@ enum Command {
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
     Config,
+    /// Put NVIDIA's shader heap setting into this program's driver profile
+    /// (`larp-gpu` `nvprofile.rs`). Exit code 0 set, 1 failed, 2 needs
+    /// administrator rights, 3 nothing to do here.
+    Nvprofile,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -141,9 +150,23 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    // First, while no thread of ours exists and before anything reads a
+    // `LARP_` switch: the proven set's defaults for `run` (`defaults.rs`).
+    let defaulted = defaults::apply();
     larp_core::logging::init();
-    // GIMZZY: author notice (GPL-3.0 section 7(b), COPYRIGHT-GIMZZY.txt).
-    tracing::info!("start: GIMZZY build");
+    defaults::say(&defaulted);
+    // Every panic goes into the log with where it happened and the calls that led there.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        tracing::error!("panic: {panic}\n{}", std::backtrace::Backtrace::force_capture());
+        default_hook(panic);
+    }));
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        args = ?std::env::args().skip(1).collect::<Vec<_>>(),
+        switches = ?std::env::vars().filter(|(k, _)| k.starts_with("LARP_")).collect::<Vec<_>>(),
+        "start: GIMZZY build"
+    );
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
     let cli = Cli::parse();
@@ -173,7 +196,7 @@ fn main() -> Result<()> {
         } => {
             // `LARP_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
             // there, with the end of the title's slots that follows from it.
-            if let Some(n) = std::env::var("LARP_VIEW_LIMIT").ok().and_then(|v| v.parse().ok()) {
+            if let Some(n) = view_limit_from_env(std::env::var("LARP_VIEW_LIMIT").ok().as_deref()) {
                 larp_hle::translate_as_host(n);
             }
             translate::run(paths, validate, pipelines, list, jobs)
@@ -189,6 +212,7 @@ fn main() -> Result<()> {
             title_args,
         } => run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args),
         Command::Config => show_config(),
+        Command::Nvprofile => std::process::exit(larp_hle::nvprofile::command()),
     }
 }
 
@@ -218,4 +242,28 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
     let game = larp_core::Config::load()?.game_dir;
     anyhow::ensure!(game.is_some(), "no paths given and LARP_GAME_DIR is not set");
     Ok(game.into_iter().collect())
+}
+
+/// Parses the diagnostic null-slot override. Trim shell-added whitespace, as other LARP switches do.
+fn view_limit_from_env(value: Option<&str>) -> Option<u32> {
+    value.and_then(|value| value.trim().parse().ok())
+}
+
+#[cfg(test)]
+mod view_limit_tests {
+    use super::view_limit_from_env;
+
+    #[test]
+    fn view_limit_accepts_shell_whitespace() {
+        assert_eq!(view_limit_from_env(Some(" 1024 ")), Some(1024));
+        assert_eq!(view_limit_from_env(Some("1024 ")), Some(1024));
+        assert_eq!(view_limit_from_env(Some("\t1024\n")), Some(1024));
+    }
+
+    #[test]
+    fn view_limit_ignores_missing_or_invalid_values() {
+        for value in [None, Some(""), Some("   "), Some("abc"), Some("4294967296")] {
+            assert_eq!(view_limit_from_env(value), None, "{value:?}");
+        }
+    }
 }

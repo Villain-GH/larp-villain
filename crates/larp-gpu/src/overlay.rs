@@ -17,6 +17,7 @@
 mod dial;
 mod font;
 pub mod perf;
+mod picture;
 
 pub use dial::{Dial, Kind, Level, Scale};
 
@@ -69,6 +70,10 @@ pub enum Band {
     /// The speedometer's round dial with its gauges, [`dial::HEIGHT`] high,
     /// across the panel's width. Its spans are not drawn.
     Dial(Dial),
+    /// GIMZZY: a row of tab names, a filled pill under the one `width` columns from `column`.
+    Tabs { column: u16, width: u16 },
+    /// GIMZZY: a title row with a button's pill `width` columns from `column`, filled when `lit`.
+    Header { column: u16, width: u16, lit: bool },
 }
 
 /// Text at a column of the panel's grid.
@@ -192,7 +197,8 @@ const CELL_W: u32 = 12;
 const GLYPH_H: u32 = 18;
 /// Rows' heights before scaling, and the panel's margin.
 const ROW_H: u32 = 26;
-const TITLE_H: u32 = 34;
+const TITLE_H: u32 = 46;
+const TABS_H: u32 = 38;
 const RULE_H: u32 = 12;
 const MARGIN: u32 = 20;
 
@@ -227,11 +233,72 @@ impl Look {
     }
 }
 
-const BACKGROUND: [u8; 3] = [16, 18, 24];
-const BORDER: [u8; 3] = [58, 74, 102];
-const TITLE_BAND: [u8; 3] = [26, 32, 46];
-const SELECTED_BAND: [u8; 3] = [36, 54, 86];
-const RULE: [u8; 3] = [46, 54, 70];
+/// The picked background and colour, as indices into [`BACKGROUNDS`] and
+/// [`ACCENTS`]; the menu, the compiling panel and F9 are all painted with them.
+static THEME: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
+
+/// dark, black, navy, purple, green, red, gray.
+const BACKGROUNDS: [[u8; 3]; 7] =
+    [[15, 16, 21], [0, 0, 0], [10, 18, 40], [24, 12, 36], [10, 26, 18], [34, 10, 14], [36, 38, 42]];
+/// magenta (GIMZZY's), blue, cyan, green, red, orange, purple, white.
+const ACCENTS: [[u8; 3]; 8] = [
+    [224, 22, 128], [40, 120, 240], [0, 180, 200], [40, 180, 90],
+    [220, 50, 50], [240, 130, 20], [150, 80, 230], [190, 195, 205],
+];
+
+/// The background choice that is the user's own picture.
+const PICTURE: usize = BACKGROUNDS.len();
+/// That picture, while it is the choice; read again each time it is chosen.
+static IMAGE: Mutex<Option<picture::Image>> = Mutex::new(None);
+
+/// Sets the background (`which` 0) or the colour (1) of every panel.
+/// Choosing the picture in the menu opens a window to browse for it.
+pub fn set_theme(which: usize, index: usize) {
+    let Some(slot) = THEME.get(which) else { return };
+    if slot.swap(index, Ordering::Relaxed) == index || which != 0 {
+        return;
+    }
+    let image = if index == PICTURE { picture::load() } else { None };
+    *IMAGE.lock().unwrap_or_else(|e| e.into_inner()) = image;
+    // Not at the start, where no menu shows.
+    if index == PICTURE && SLOTS[Place::Middle as usize].shown.load(Ordering::Acquire) {
+        browse();
+    }
+}
+
+/// The browse window on a thread of its own: the game goes on meanwhile.
+fn browse() {
+    static OPEN: AtomicBool = AtomicBool::new(false);
+    if OPEN.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    std::thread::spawn(|| {
+        if picture::browse().is_some() && picked(0) == PICTURE {
+            let image = picture::load();
+            *IMAGE.lock().unwrap_or_else(|e| e.into_inner()) = image;
+            // The menu drawn again, now with the picture.
+            let panel = SLOTS[Place::Middle as usize].panel.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some((_, panel)) = panel.filter(|_| SLOTS[Place::Middle as usize].shown.load(Ordering::Acquire)) {
+                show(panel);
+            }
+        }
+        OPEN.store(false, Ordering::Release);
+    });
+}
+
+fn picked(which: usize) -> usize {
+    THEME[which].load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The background, `by` steps lighter.
+fn shade(by: u8) -> [u8; 3] {
+    BACKGROUNDS.get(picked(0)).unwrap_or(&BACKGROUNDS[0]).map(|c| c.saturating_add(by))
+}
+
+fn accent() -> [u8; 3] {
+    ACCENTS[picked(1).min(ACCENTS.len() - 1)]
+}
+
 const MARK: [u8; 3] = [238, 241, 246];
 
 fn tone(tone: Tone) -> [u8; 3] {
@@ -239,7 +306,8 @@ fn tone(tone: Tone) -> [u8; 3] {
         Tone::Heading => [238, 241, 246],
         Tone::Text => [214, 220, 230],
         Tone::Dim => [128, 138, 152],
-        Tone::Value => [146, 210, 255],
+        // The picked colour, half way to white, so it reads on the background.
+        Tone::Value => accent().map(|c| c / 2 + 127),
         Tone::Fixed => [228, 182, 100],
         Tone::Now => [132, 204, 148],
         Tone::Later => [212, 170, 112],
@@ -249,8 +317,9 @@ fn tone(tone: Tone) -> [u8; 3] {
 
 fn row_height(band: &Band, look: &Look) -> u32 {
     match band {
-        Band::Title => TITLE_H,
+        Band::Title | Band::Header { .. } => TITLE_H,
         Band::Rule => RULE_H,
+        Band::Tabs { .. } => TABS_H,
         Band::Bars(_) | Band::Head => 2 * look.row,
         Band::Meter { thick, .. } => u32::from(*thick) + 3,
         Band::Dial(_) => dial::HEIGHT,
@@ -261,7 +330,7 @@ fn row_height(band: &Band, look: &Look) -> u32 {
 /// Where the first row starts before scaling: a title row against the
 /// border, any other a margin below it.
 fn top(panel: &Panel, look: &Look) -> u32 {
-    if panel.rows.first().is_some_and(|r| r.band == Band::Title) { 1 } else { look.margin }
+    if panel.rows.first().is_some_and(|r| matches!(r.band, Band::Title | Band::Header { .. })) { 1 } else { look.margin }
 }
 
 /// The panel's size in pixels before scaling.
@@ -292,6 +361,21 @@ pub(crate) struct Picture {
     pub(crate) alpha: Option<Vec<u8>>,
 }
 
+/// A rectangle with corners of radius `r`, filled a row at a time.
+fn rounded(fill: &mut impl FnMut(u32, u32, u32, u32, [u8; 3]), x0: u32, y0: u32, x1: u32, y1: u32, r: u32, colour: [u8; 3]) {
+    let r = r.min(y1.saturating_sub(y0) / 2).min(x1.saturating_sub(x0) / 2);
+    for y in y0..y1 {
+        let from_edge = (y - y0).min(y1 - 1 - y);
+        let inset = if from_edge < r {
+            let d = (r - from_edge) as f32 - 0.5;
+            (r as f32 - (r as f32 * r as f32 - d * d).max(0.0).sqrt()).round() as u32
+        } else {
+            0
+        };
+        fill(x0 + inset, y, x1 - inset, y + 1, colour);
+    }
+}
+
 /// Draws `panel` as `look` has it. An edge is its place before scaling
 /// times the look's scale, rounded to a pixel. A glyph's pixels are laid
 /// over the picture by how much of each of the picture's they cover, so
@@ -302,7 +386,15 @@ fn raster(panel: &Panel, look: Look) -> Picture {
     let px = |v: u32| look.px(v);
     let (width, height) = (px(w).max(1), px(h).max(1));
     let one = px(1).max(1);
-    let mut pixels = vec![BACKGROUND; (width * height) as usize];
+    let mut pixels = vec![shade(0); (width * height) as usize];
+    if let Some(image) = IMAGE.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+    {
+        for (at, pixel) in pixels.iter_mut().enumerate() {
+            let under = image.fit(at as u32 % width, at as u32 / width, width, height);
+            // Low bits dropped: fewer colours for the HDR encoder to work out.
+            *pixel = std::array::from_fn(|n| ((u16::from(under[n]) * 45 + u16::from(pixel[n]) * 55) / 100) as u8 & 0xFC);
+        }
+    }
     let mut fill = |x0: u32, y0: u32, x1: u32, y1: u32, colour: [u8; 3]| {
         let (x0, x1) = (x0.min(width), x1.min(width));
         for y in y0..y1.min(height) {
@@ -313,10 +405,10 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         }
     };
     if look.border {
-        fill(0, 0, width, one, BORDER);
-        fill(0, height - one, width, height, BORDER);
-        fill(0, 0, one, height, BORDER);
-        fill(width - one, 0, width, height, BORDER);
+        fill(0, 0, width, one, shade(30));
+        fill(0, height - one, width, height, shade(30));
+        fill(0, 0, one, height, shade(30));
+        fill(width - one, 0, width, height, shade(30));
     }
     let mut y = top(panel, &look);
     // Text, drawn once the bands are down: column, top before scaling, the
@@ -328,18 +420,37 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         let rh = row_height(&row.band, &look);
         let (y0, y1) = (px(y), px(y + rh));
         match &row.band {
-            Band::Title => fill(one, y0, width - one, y1, TITLE_BAND),
-            Band::Selected => fill(px(look.margin / 2), y0, width - px(look.margin / 2), y1, SELECTED_BAND),
+            Band::Title => {
+                fill(one, y0, width - one, y1, shade(9));
+                fill(one, y0, width - one, y0 + px(3), accent());
+            }
+            Band::Header { column, width: columns, lit } => {
+                fill(one, y0, width - one, y1, shade(9));
+                fill(one, y0, width - one, y0 + px(3), accent());
+                let left = px(look.margin + u32::from(*column) * CELL_W);
+                let right = px(look.margin + u32::from(*column + *columns) * CELL_W);
+                rounded(&mut fill, left, px(y + 10), right, px(y + rh - 7), px(9), if *lit { accent() } else { shade(30) });
+            }
+            Band::Tabs { column, width: columns } => {
+                let left = px(look.margin + u32::from(*column) * CELL_W);
+                let right = px(look.margin + u32::from(*column + *columns) * CELL_W);
+                rounded(&mut fill, left, px(y + 5), right, px(y + rh - 5), px(9), accent());
+            }
+            Band::Selected => {
+                let (left, right) = (px(look.margin / 2), width - px(look.margin / 2));
+                rounded(&mut fill, left, y0, right, y1, px(7), shade(22));
+                fill(left, y0 + px(5), left + px(4), y1 - px(5), accent());
+            }
             Band::Rule => {
                 let line = px(y + rh / 2);
-                fill(px(look.margin), line, width - px(look.margin), line + one, RULE);
+                fill(px(look.margin), line, width - px(look.margin), line + one, shade(21));
             }
             Band::Bars(bars) => {
                 // A baseline, and the bars standing on it in slots of three
                 // (two of bar, one of gap) before scaling.
                 let (left, right) = (look.margin, w - look.margin);
                 let base = y + rh - 1;
-                fill(px(left), px(base), px(right), y1, RULE);
+                fill(px(left), px(base), px(right), y1, shade(21));
                 let shown = bars.len().min(((right - left) / 3) as usize);
                 let mut x = right - shown as u32 * 3;
                 for &(tall, tone_of) in &bars[bars.len() - shown..] {
@@ -354,7 +465,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 let (left, right) = (px(look.margin), px(w - look.margin));
                 let (top, bottom) = (px(y + 1), px(y + 1 + u32::from(*thick)));
                 let bottom = bottom.max(top + 1);
-                fill(left, top, right, bottom, RULE);
+                fill(left, top, right, bottom, shade(21));
                 let along = |at: u64| left + (at * u64::from(right - left) / u64::from(u16::MAX)) as u32;
                 let mut at = 0u64;
                 for &(len, colour) in parts {
@@ -479,12 +590,37 @@ fn half(v: f32) -> u16 {
 /// Writes `picture` into `to`, rows `pitch` bytes apart, as `texel`s.
 /// The colours are display values: stored as they are in the eight- and
 /// ten-bit formats (which the title's frame fills with display values),
-/// made linear for the float one.
+/// made linear for the float one, and PQ at paper white in ten bits on an
+/// HDR10 output.
 ///
 /// # Safety
 /// `to` must be writable for `pitch * picture.height` bytes, and `pitch`
 /// at least `picture.width * texel.bytes()`.
 pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch: usize) {
+    // A ten-bit back buffer in HDR10 holds PQ: the panel at paper white, not at 10,000 nits.
+    let pq = (texel == Texel::Rgb10a2 && crate::hdr::hdr_active()).then(crate::hdr::paper_white);
+    // SAFETY: caller upholds `to` and `pitch` bounds.
+    unsafe { encode_with_pq(picture, texel, pq, to, pitch) };
+}
+
+/// [`encode`] with explicit HDR10 PQ paper white (`Some(nits)` for `Rgb10a2` on HDR10).
+///
+/// # Safety
+/// Same as [`encode`].
+unsafe fn encode_with_pq(picture: &Picture, texel: Texel, pq: Option<f32>, to: *mut u8, pitch: usize) {
+    // Cache [r, g, b] -> PQ word so panel redraws (a few dozen unique colours across
+    // hundreds of thousands of pixels at 4K) avoid millions of `f64::powf` calls on the
+    // present thread while holding `dlssfg::PRESENTING`.
+    let mut pq_cache = if pq.is_some() {
+        std::collections::HashMap::with_capacity(256)
+    } else {
+        std::collections::HashMap::new()
+    };
+    let mut last_rgb = [0u8; 3];
+    let mut last_pq = pq.map_or(0, |white| crate::hdr::pq_word(last_rgb, white));
+    if pq.is_some() {
+        pq_cache.insert(last_rgb, last_pq);
+    }
     let linear = |v: u8| {
         let c = f32::from(v) / 255.0;
         if c <= 0.04045 {
@@ -493,6 +629,9 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
             ((c + 0.055) / 1.055).powf(2.4)
         }
     };
+    let linear_half = (texel == Texel::Rgba16f)
+        .then(|| std::array::from_fn::<u16, 256, _>(|v| half(linear(v as u8))));
+    let half_one = half(1.0);
     for y in 0..picture.height as usize {
         let row = &picture.pixels[y * picture.width as usize..(y + 1) * picture.width as usize];
         // SAFETY: inside the caller's rows.
@@ -517,14 +656,34 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
                         .write_unaligned([b, g, r, a]),
                     Texel::Rgb10a2 => {
                         let ten = |v: u8| u32::from(v) * 1023 / 255;
-                        let v = ten(r) | ten(g) << 10 | ten(b) << 20 | 3 << 30;
+                        let v = match pq {
+                            Some(white) => {
+                                let rgb = [r, g, b];
+                                if rgb == last_rgb {
+                                    last_pq
+                                } else {
+                                    let w = *pq_cache
+                                        .entry(rgb)
+                                        .or_insert_with(|| crate::hdr::pq_word(rgb, white));
+                                    last_rgb = rgb;
+                                    last_pq = w;
+                                    w
+                                }
+                            }
+                            None => ten(r) | ten(g) << 10 | ten(b) << 20 | 3 << 30,
+                        };
                         out.add(4 * x).cast::<u32>().write_unaligned(v);
                     }
                     Texel::Rgba16f => {
-                        // The colours are made linear before they are weighted.
-                        let weight = f32::from(a) / 255.0;
-                        let (r, g, b) = straight;
-                        let v = [half(linear(r) * weight), half(linear(g) * weight), half(linear(b) * weight), half(weight)];
+                        let v = if a == 255 {
+                            let lut = linear_half.as_ref().unwrap();
+                            [lut[usize::from(r)], lut[usize::from(g)], lut[usize::from(b)], half_one]
+                        } else {
+                            // The colours are made linear before they are weighted.
+                            let weight = f32::from(a) / 255.0;
+                            let (r, g, b) = straight;
+                            [half(linear(r) * weight), half(linear(g) * weight), half(linear(b) * weight), half(weight)]
+                        };
                         out.add(8 * x).cast::<[u16; 4]>().write_unaligned(v);
                     }
                 }
@@ -552,6 +711,50 @@ fn picture(place: Place, drawn: u64, look_of: impl FnOnce(&Panel) -> Option<Look
 
 pub(crate) use copy::record;
 
+/// GIMZZY: where the middle panel was last copied: its left and top in the back buffer, its scale,
+/// and the back buffer's size. For the mouse on its button.
+static PLACED_AT: Mutex<Option<(u32, u32, f32, u32, u32)>> = Mutex::new(None);
+
+/// Whether the point `(x, y)` of a window's client area of `client` size is on the button of the
+/// panel in the middle (a [`Band::Header`] row, the panel's first).
+pub fn on_header_button(x: i32, y: i32, client: (i32, i32)) -> bool {
+    let Some(placed) = *PLACED_AT.lock().unwrap_or_else(|e| e.into_inner()) else { return false };
+    let panel = SLOTS[Place::Middle as usize].panel.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((_, panel)) = panel.as_ref() else { return false };
+    let Some(Band::Header { column, width, .. }) = panel.rows.first().map(|r| &r.band) else { return false };
+    button_hit(placed, (*column, *width), (x, y), client)
+}
+
+fn button_hit(placed: (u32, u32, f32, u32, u32), button: (u16, u16), at: (i32, i32), client: (i32, i32)) -> bool {
+    let (left, top, scale, back_w, back_h) = placed;
+    if client.0 <= 0 || client.1 <= 0 || scale <= 0.0 {
+        return false;
+    }
+    // The window's point in the back buffer, then in the panel before scaling.
+    let u = (at.0 as f32 * back_w as f32 / client.0 as f32 - left as f32) / scale;
+    let v = (at.1 as f32 * back_h as f32 / client.1 as f32 - top as f32) / scale;
+    let from = (MARGIN + u32::from(button.0) * CELL_W) as f32;
+    let to = from + (u32::from(button.1) * CELL_W) as f32;
+    // The title row starts a pixel down; the pill stands inside it.
+    (from..to).contains(&u) && (11.0..(1 + TITLE_H - 7) as f32).contains(&v)
+}
+
+#[cfg(test)]
+mod button_tests {
+    use super::*;
+
+    #[test]
+    fn a_click_is_found_through_the_windows_stretch() {
+        // A panel at (500, 200) of a 2560x1440 picture at scale 1, in a 1280x720 window.
+        let placed = (500, 200, 1.0, 2560, 1440);
+        let button = (16, 13);
+        let middle = ((500 + MARGIN + 22 * CELL_W) as i32 / 2, (200 + 24) / 2);
+        assert!(button_hit(placed, button, middle, (1280, 720)));
+        assert!(!button_hit(placed, button, (middle.0 - 100, middle.1), (1280, 720)));
+        assert!(!button_hit(placed, button, (middle.0, middle.1 + 40), (1280, 720)));
+    }
+}
+
 /// The copy of the drawn panel into the back buffer (D3D12).
 mod copy {
     use std::sync::Mutex;
@@ -575,6 +778,8 @@ mod copy {
         /// For a picture the game shows through: its texture, in the state
         /// pixel shaders read it in, and the texture's format.
         clear: Option<(ID3D12Resource, DXGI_FORMAT)>,
+        /// The scale it was drawn at.
+        scale: f32,
     }
 
     /// The scale the speedometer is drawn at: its dial a fixed share of the
@@ -679,7 +884,7 @@ mod copy {
         if drawn.as_ref().is_some_and(|d| d.output != output) {
             *drawn = None;
         }
-        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, clear: None });
+        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, scale: 0.0, clear: None });
         let mut held = Vec::new();
         let look_of = |panel: &Panel| match place {
             Place::Middle => {
@@ -758,6 +963,7 @@ mod copy {
             }
             d.buffer = Some((resource, footprint));
             d.number = number;
+            d.scale = look.scale;
             d.inset = if place == Place::Middle { 0 } else { look.px(CORNER_INSET) };
         }
         let Some((buffer, footprint)) = d.buffer.as_ref() else {
@@ -774,6 +980,9 @@ mod copy {
             Place::Top => ((width - f.Width) / 2, inset),
             Place::Gauge => (width - f.Width - inset, height - f.Height - inset),
         };
+        if place == Place::Middle {
+            *super::PLACED_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some((x, y, d.scale, width, height));
+        }
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
             pResource: unsafe { std::mem::transmute_copy(buffer) },
@@ -793,7 +1002,7 @@ mod copy {
             unsafe {
                 list.ResourceBarrier(&[crate::host::transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
             }
-            crate::planes::record_in(host, list, back, format_back, texture, *viewed, true, [x as i32, y as i32], [f.Width, f.Height]);
+            crate::planes::record_in(host, list, back, [width, height], format_back, texture, *viewed, true, [x as i32, y as i32], [f.Width, f.Height]);
             // SAFETY: as above.
             unsafe {
                 list.ResourceBarrier(&[crate::host::transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]);
@@ -807,5 +1016,45 @@ mod copy {
         unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
         held.push(buffer.clone());
         held
+    }
+}
+
+#[cfg(test)]
+mod hdr_encode_tests {
+    use super::*;
+
+    #[test]
+    fn hdr10_pq_encode_cache_matches_pq_word_exactly() {
+        let palette = [
+            [0, 0, 0],
+            [18, 20, 24],
+            [255, 255, 255],
+            [255, 180, 40],
+            [80, 200, 120],
+            [220, 60, 60],
+        ];
+        let width = 32u32;
+        let height = 8u32;
+        let mut pixels = Vec::with_capacity((width * height) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                let idx = if x < 16 { (y as usize) % palette.len() } else { ((x + y) as usize) % palette.len() };
+                pixels.push(palette[idx]);
+            }
+        }
+        let pic = Picture { width, height, pixels };
+        let pitch = (width as usize * 4).next_multiple_of(256);
+        let mut buf = vec![0u8; pitch * height as usize];
+        let white = 150.0f32;
+        // SAFETY: `buf` is `pitch * height` bytes and `pitch >= width * 4`.
+        unsafe { encode_with_pq(&pic, Texel::Rgb10a2, Some(white), buf.as_mut_ptr(), pitch) };
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let off = y * pitch + x * 4;
+                let got = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+                let want = crate::hdr::pq_word(pic.pixels[y * width as usize + x], white);
+                assert_eq!(got, want, "mismatch at ({x}, {y})");
+            }
+        }
     }
 }

@@ -7,6 +7,7 @@
 
 use std::time::{Duration, Instant};
 
+use crate::modules::gameinput::mnk;
 use larp_game::settings::{Page, When};
 use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
 
@@ -22,6 +23,8 @@ pub const BACK: u32 = 0x20;
 pub const PREV_PAGE: u32 = 0x40;
 pub const NEXT_PAGE: u32 = 0x80;
 pub const TOGGLE: u32 = 0x100;
+/// Not the menu's: F6 switches the `first_person` option, menu open or not.
+pub const FIRST_PERSON: u32 = 0x200;
 
 const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 /// A direction held repeats after this, then this often.
@@ -35,7 +38,7 @@ const LABEL_AT: u16 = 2;
 const VALUE_AT: u16 = 34;
 const WHEN_AT: u16 = 60;
 /// Rows of the selected option's description.
-const ABOUT_ROWS: usize = 2;
+const ABOUT_ROWS: usize = 4;
 /// Rows of when its change takes effect.
 const EFFECT_ROWS: usize = 2;
 
@@ -44,8 +47,8 @@ pub(super) struct Menu {
     open: bool,
     page: usize,
     /// Per page: the option the cursor is on and the first one shown.
-    cursor: [usize; 2],
-    top: [usize; 2],
+    cursor: [usize; PAGES.len()],
+    top: [usize; PAGES.len()],
     /// While a value is being chosen: its index in the option's picks
     /// (0 the default).
     edit: Option<usize>,
@@ -57,14 +60,209 @@ pub(super) struct Menu {
     swallow: bool,
     /// A line for the next panel (a refused change).
     note: Option<String>,
+    /// GIMZZY: the Keybinds tab is taking a key for this action.
+    capture: Option<Capture>,
+    /// GIMZZY: the cursor is on the header's Restart button; true once it was pressed and waits
+    /// for the second press.
+    restart: Option<bool>,
 }
 
-const PAGES: [Page; 2] = [Page::Picture, Page::Untested];
+/// Taking a key: first everything is let go (the Enter that asked), then the first key down is
+/// taken, then everything is let go again, so the key does not also steer the menu.
+#[derive(Clone, Copy)]
+struct Capture {
+    action: usize,
+    stage: Stage,
+}
 
-/// The options of page `page`, by index into the state's.
+#[derive(Clone, Copy, PartialEq)]
+enum Stage {
+    Release,
+    Armed,
+    Taken,
+}
+
+/// The share of a poll of a menu waiting for a key: `down` gives the keys and mouse buttons held.
+/// True while the menu's actions are to be left alone.
+pub fn capture(down: impl FnOnce() -> Vec<u8>) -> bool {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else { return false };
+    let down = down();
+    let Some(mut c) = s.menu.capture.filter(|_| s.menu.open) else {
+        s.menu.capture = None;
+        return false;
+    };
+    match c.stage {
+        Stage::Release if down.is_empty() => c.stage = Stage::Armed,
+        Stage::Armed => {
+            if let Some(&vk) = down.first() {
+                c.stage = Stage::Taken;
+                take_key(s, c.action, vk);
+            }
+        }
+        Stage::Taken if down.is_empty() => {
+            s.menu.capture = None;
+            show(s);
+            return true;
+        }
+        _ => {}
+    }
+    s.menu.capture = Some(c);
+    if c.stage == Stage::Taken {
+        show(s);
+    }
+    true
+}
+
+/// Escape and F10 cancel, Delete unbinds, anything else becomes the action's one key.
+fn take_key(s: &mut State, action: usize, vk: u8) {
+    let (name, label) = mnk::ACTIONS[action];
+    let keys: &[u8] = match vk {
+        0x1B | 0x79 => {
+            s.menu.note = Some("Not changed.".to_owned());
+            return;
+        }
+        0x2E => &[],
+        _ => &[vk],
+    };
+    let also: Vec<&str> = mnk::ACTIONS
+        .iter()
+        .filter(|(n, _)| *n != name && keys.first().is_some_and(|k| mnk::bound(n).contains(k)))
+        .map(|&(_, l)| l)
+        .collect();
+    s.menu.note = Some(match mnk::rebind(name, keys) {
+        Ok(()) if keys.is_empty() => format!("{label}: no key now."),
+        Ok(()) if also.is_empty() => format!("{label}: {}.", mnk::key_name(vk)),
+        Ok(()) => format!("{label}: {}. Also used by {}.", mnk::key_name(vk), also.join(", ")),
+        Err(e) => format!("Not written: {e}"),
+    });
+}
+
+/// The rows of the Keybinds tab: each action, and one that puts the shipped keys back.
+fn keybind_rows() -> usize {
+    if mnk::file().is_some() { mnk::ACTIONS.len() + 1 } else { 0 }
+}
+
+fn keybinds_shown(s: &State) -> bool {
+    PAGES[s.menu.page] == Page::Keybinds
+}
+
+/// The Keybinds tab's share of [`act_on`].
+fn act_on_keybinds(s: &mut State, act: u32) {
+    let page = s.menu.page;
+    let n = keybind_rows();
+    let at = s.menu.cursor[page];
+    s.menu.note = None;
+    if act & UP != 0 && n > 0 {
+        s.menu.cursor[page] = (at + n - 1) % n;
+    } else if act & DOWN != 0 && n > 0 {
+        s.menu.cursor[page] = (at + 1) % n;
+    } else if act & (LEFT | PREV_PAGE) != 0 {
+        s.menu.page = (page + PAGES.len() - 1) % PAGES.len();
+    } else if act & (RIGHT | NEXT_PAGE) != 0 {
+        s.menu.page = (page + 1) % PAGES.len();
+    } else if act & CONFIRM != 0 && n > 0 {
+        if at < mnk::ACTIONS.len() {
+            s.menu.capture = Some(Capture { action: at, stage: Stage::Release });
+        } else {
+            s.menu.note = Some(match mnk::reset_bindings() {
+                Ok(()) => "The shipped keys are back.".to_owned(),
+                Err(e) => format!("Not written: {e}"),
+            });
+        }
+    } else if act & BACK != 0 {
+        close(s);
+    }
+    keep_in_view(s);
+}
+
+/// The cursor's row stays in view.
+fn keep_in_view(s: &mut State) {
+    let page = s.menu.page;
+    let at = s.menu.cursor[page];
+    let top = &mut s.menu.top[page];
+    if at < *top {
+        *top = at;
+    } else if at >= *top + VISIBLE {
+        *top = at + 1 - VISIBLE;
+    }
+}
+
+const PAGES: [Page; 7] = [Page::Picture, Page::Controls, Page::Keybinds, Page::Extras, Page::Misc, Page::Settings, Page::Untested];
+
+/// Columns between two tabs.
+const TAB_GAP: u16 = 1;
+
+/// The Keybinds tab under the title and the tabs already in `rows`.
+fn show_keybinds(s: &State, mut rows: Vec<Row>) {
+    let page = s.menu.page;
+    let (at, top, n) = (s.menu.cursor[page], s.menu.top[page], keybind_rows());
+    let on = n > 0;
+    let head = if on { "Keyboard and mouse. Saved to bindings.ini at once." } else { "Mouse and keyboard is off." };
+    let mut first = vec![span(LABEL_AT, head, Tone::Dim)];
+    if on {
+        first.push(span(WHEN_AT + 6, format!("{}/{n}", at + 1), Tone::Dim));
+    }
+    rows.push(row(Band::Plain, first));
+    rows.push(rule());
+    for slot in 0..VISIBLE {
+        let i = top + slot;
+        if i >= n {
+            rows.push(row(Band::Plain, Vec::new()));
+            continue;
+        }
+        let selected = i == at && s.menu.restart.is_none();
+        let tone = if selected { Tone::Heading } else { Tone::Text };
+        let spans = match mnk::ACTIONS.get(i) {
+            Some(&(name, label)) => {
+                let taking = s.menu.capture.is_some_and(|c| c.action == i && c.stage != Stage::Taken);
+                let keys = mnk::bound(name).into_iter().map(mnk::key_name).collect::<Vec<_>>().join(", ");
+                let (text, value_tone) = match (taking, keys.is_empty()) {
+                    (true, _) => ("press a key...".to_owned(), Tone::Later),
+                    (false, true) => ("not bound".to_owned(), Tone::Dim),
+                    (false, false) => (keys, Tone::Value),
+                };
+                vec![span(LABEL_AT, label, tone), span(VALUE_AT, text, value_tone)]
+            }
+            None => vec![span(LABEL_AT, "Put the shipped keys back", tone)],
+        };
+        rows.push(row(if selected { Band::Selected } else { Band::Plain }, spans));
+    }
+    rows.push(rule());
+    let help: &[&str] = if on {
+        &[
+            "Press Enter, then the key or mouse button you want.",
+            "Delete removes the binding. Esc cancels.",
+            "Button pictures on screen follow at the next start.",
+        ]
+    } else {
+        &["Set keyboard = on in options.ini and start the game again."]
+    };
+    for i in 0..ABOUT_ROWS {
+        rows.push(row(Band::Plain, vec![span(LABEL_AT, help.get(i).copied().unwrap_or(""), Tone::Text)]));
+    }
+    let note = s.menu.note.clone().unwrap_or_default();
+    rows.push(row(Band::Plain, vec![span(LABEL_AT, note, Tone::Later)]));
+    finish(rows, "Up/Down move     Left/Right tab     Enter change     Esc close");
+}
+
+fn tab_name(page: Page) -> &'static str {
+    match page {
+        Page::Picture => "Picture",
+        Page::Controls => "Controls",
+        Page::Extras => "Extras",
+        Page::Misc => "Misc",
+        Page::Settings => "Settings",
+        Page::Keybinds => "Keybinds",
+        Page::Untested => "Untested",
+    }
+}
+
+/// The options of page `page`, by index into the state's: not one given
+/// at the launch alone.
 fn on_page(s: &State, page: usize) -> Vec<usize> {
     (0..s.opts.len())
-        .filter(|&i| s.opts[i].def.page == PAGES[page])
+        .filter(|&i| s.opts[i].def.page == PAGES[page] && !s.opts[i].def.at_launch())
         .collect()
 }
 
@@ -87,6 +285,15 @@ pub fn input(held: u32, anything: bool) -> bool {
     };
     let pressed = held & !s.menu.held;
     s.menu.held = held;
+    if pressed & FIRST_PERSON != 0
+        && let Some(o) = s.opts.iter().position(|o| o.def.target == larp_game::settings::Target::FirstPerson)
+    {
+        // Its choices are off, on.
+        change(s, o, Some(usize::from(!crate::firstperson::on())));
+        if s.menu.open {
+            show(s);
+        }
+    }
     if pressed & TOGGLE != 0 {
         if s.menu.open {
             close(s);
@@ -130,13 +337,70 @@ pub fn input(held: u32, anything: bool) -> bool {
 fn close(s: &mut State) {
     s.menu.open = false;
     s.menu.edit = None;
+    s.menu.capture = None;
+    s.menu.restart = None;
     s.menu.repeat = None;
     s.menu.note = None;
     s.menu.swallow = true;
     overlay::hide();
 }
 
+/// The header's button clicked: the first click asks, the second restarts.
+pub fn click_restart() {
+    let mut guard = state();
+    let Some(s) = guard.as_mut().filter(|s| s.menu.open) else { return };
+    if s.menu.restart == Some(true) {
+        println!("settings       menu: restart asked");
+        crate::modules::lifecycle::restart();
+    }
+    s.menu.restart = Some(true);
+    s.menu.edit = None;
+    s.menu.capture = None;
+    s.menu.note = None;
+    show(s);
+}
+
+/// The header's Restart button, above the first row: Up from there reaches it, Enter twice
+/// restarts. True if the press was the button's.
+fn act_on_restart(s: &mut State, act: u32) -> bool {
+    let page = s.menu.page;
+    let Some(armed) = s.menu.restart else {
+        if act & UP != 0 && s.menu.edit.is_none() && s.menu.cursor[page] == 0 {
+            s.menu.restart = Some(false);
+            s.menu.note = None;
+            return true;
+        }
+        return false;
+    };
+    if act & CONFIRM != 0 {
+        if armed {
+            println!("settings       menu: restart asked");
+            crate::modules::lifecycle::restart();
+        }
+        s.menu.restart = Some(true);
+    } else if act & (DOWN | BACK) != 0 {
+        s.menu.restart = None;
+    } else if act & UP != 0 {
+        // On round to the last row.
+        s.menu.restart = None;
+        let rows = if keybinds_shown(s) { keybind_rows() } else { on_page(s, page).len() };
+        s.menu.cursor[page] = rows.saturating_sub(1);
+        keep_in_view(s);
+    } else if act & (LEFT | RIGHT | PREV_PAGE | NEXT_PAGE) != 0 {
+        s.menu.restart = None;
+        return false;
+    }
+    true
+}
+
 fn act_on(s: &mut State, act: u32) {
+    if act_on_restart(s, act) {
+        return;
+    }
+    if keybinds_shown(s) {
+        act_on_keybinds(s, act);
+        return;
+    }
     let page = s.menu.page;
     let list = on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
@@ -177,15 +441,7 @@ fn act_on(s: &mut State, act: u32) {
         close(s);
         return;
     }
-    // The cursor's row stays in view.
-    let page = s.menu.page;
-    let at = s.menu.cursor[page];
-    let top = &mut s.menu.top[page];
-    if at < *top {
-        *top = at;
-    } else if at >= *top + VISIBLE {
-        *top = at + 1 - VISIBLE;
-    }
+    keep_in_view(s);
 }
 
 /// The file's value of option `o` becomes `to`: written to the file at
@@ -261,10 +517,23 @@ fn rule() -> Row {
 
 fn when_text(when: When) -> (&'static str, Tone) {
     match when {
-        When::Now => ("now", Tone::Now),
+        When::Now => ("", Tone::Now),
         When::Reset => ("now, resets", Tone::Now),
         When::Start(_) => ("next start", Tone::Later),
     }
+}
+
+/// A value cut to the value column, so it does not run into the next one. The row's description
+/// under the list says more.
+fn short(text: impl Into<String>) -> String {
+    let text = text.into();
+    let room = usize::from(WHEN_AT - VALUE_AT) - 5;
+    if text.chars().count() <= room {
+        return text;
+    }
+    let mut cut: String = text.chars().take(room - 2).collect();
+    cut.truncate(cut.trim_end().len());
+    cut + ".."
 }
 
 /// The panel for the menu as it stands, shown from the next present.
@@ -274,28 +543,51 @@ fn show(s: &State) {
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let top = s.menu.top[page];
     let mut rows = Vec::new();
-    let mut title = vec![span(1, "Settings", Tone::Heading)];
-    let mut column = 46;
-    for (i, name) in ["Picture", "Untested"].iter().enumerate() {
-        let tone = if i == page { Tone::Value } else { Tone::Dim };
-        let text = if i == page {
-            format!("[{name}]")
-        } else {
-            format!(" {name} ")
-        };
-        let width = text.len() as u16 + 2;
-        title.push(span(column, text, tone));
-        column += width;
+    let button = match s.menu.restart {
+        Some(true) => " Click again to restart ",
+        _ => " Restart now ",
+    };
+    let button_width = button.len() as u16;
+    let button_at = 17;
+    let button_tone = if s.menu.restart.is_some() { Tone::Rgb([255, 255, 255]) } else { Tone::Text };
+    rows.push(row(
+        Band::Header { column: button_at, width: button_width, lit: s.menu.restart.is_some() },
+        vec![
+            span(1, "GIMZZY V4", Tone::Heading),
+            span(button_at, button, button_tone),
+            span(COLUMNS - 9, "settings", Tone::Dim),
+        ],
+    ));
+    let mut tabs = Vec::new();
+    let mut active = (0, 0);
+    let mut column = 1;
+    for (i, &tab) in PAGES.iter().enumerate() {
+        let text = format!(" {} ", tab_name(tab));
+        let width = text.len() as u16;
+        if i == page {
+            active = (column, width);
+        }
+        tabs.push(span(column, text, if i == page { Tone::Rgb([255, 255, 255]) } else { Tone::Dim }));
+        column += width + TAB_GAP;
     }
-    rows.push(row(Band::Title, title));
+    rows.push(row(Band::Tabs { column: active.0, width: active.1 }, tabs));
+    if keybinds_shown(s) {
+        show_keybinds(s, rows);
+        return;
+    }
     let about_page = match PAGES[page] {
+        Page::Keybinds => "",
+        Page::Controls => "Controller, camera and mouse.",
+        Page::Extras => "Off unless turned on here. Takes effect at the next start.",
+        Page::Misc => "Other things.",
+        Page::Settings => "How the menu and panels look.",
         Page::Picture => "Read in the title's code.",
         Page::Untested => "Read by the title; their effect on this host is not known.",
     };
     rows.push(row(
         Band::Plain,
         vec![
-            span(1, about_page, Tone::Dim),
+            span(LABEL_AT, about_page, Tone::Dim),
             span(WHEN_AT + 6, format!("{}/{}", at + 1, list.len()), Tone::Dim),
         ],
     ));
@@ -306,25 +598,25 @@ fn show(s: &State) {
             continue;
         };
         let opt = &s.opts[o];
-        let selected = top + slot == at;
+        let selected = top + slot == at && s.menu.restart.is_none();
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
         let mut spans = vec![span(LABEL_AT, opt.def.label, label_tone)];
         match (&opt.env, s.menu.edit.filter(|_| selected)) {
             (Some((text, _)), _) => {
-                spans.push(span(VALUE_AT, text.clone(), Tone::Fixed));
+                spans.push(span(VALUE_AT, short(text.clone()), Tone::Fixed));
                 spans.push(span(WHEN_AT, "environment", Tone::Fixed));
             }
             (None, Some(e)) => {
                 spans.push(span(
                     VALUE_AT,
-                    format!("< {} >", opt.text(pick(e))),
+                    format!("< {} >", short(opt.text(pick(e)))),
                     Tone::Value,
                 ));
                 let (w, t) = when_text(opt.when(s.live));
                 spans.push(span(WHEN_AT, w, t));
             }
             (None, None) => {
-                spans.push(span(VALUE_AT, opt.text(opt.wanted), Tone::Value));
+                spans.push(span(VALUE_AT, short(opt.text(opt.wanted)), Tone::Value));
                 let (w, t) = when_text(opt.when(s.live));
                 spans.push(span(WHEN_AT, w, t));
             }
@@ -339,11 +631,14 @@ fn show(s: &State) {
         ));
     }
     rows.push(rule());
-    let selected = list.get(at).map(|&o| &s.opts[o]);
+    let selected = list.get(at).filter(|_| s.menu.restart.is_none()).map(|&o| &s.opts[o]);
     let mut about = selected.map_or_else(Vec::new, |o| wrap(o.def.about, (COLUMNS - 2) as usize));
-    about.resize(ABOUT_ROWS, String::new());
-    for line in about.into_iter().take(ABOUT_ROWS) {
-        rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
+    if s.menu.restart.is_some() {
+        about = vec!["Closes the game and starts it again, for settings that wait for the next".to_owned(), "start. Unsaved progress is lost: save in the game first.".to_owned()];
+    }
+    about.resize(about.len().max(ABOUT_ROWS), String::new());
+    for line in about {
+        rows.push(row(Band::Plain, vec![span(LABEL_AT, line, Tone::Text)]));
     }
     let (effect, effect_tone, state_line) = match selected {
         Some(o) => match (&o.env, o.def.env) {
@@ -372,32 +667,52 @@ fn show(s: &State) {
     let mut effect = wrap(&effect, (COLUMNS - 2) as usize);
     effect.resize(EFFECT_ROWS, String::new());
     for line in effect.into_iter().take(EFFECT_ROWS) {
-        rows.push(row(Band::Plain, vec![span(1, line, effect_tone)]));
+        rows.push(row(Band::Plain, vec![span(LABEL_AT, line, effect_tone)]));
     }
     let line = s.menu.note.clone().unwrap_or(state_line);
-    rows.push(row(Band::Plain, vec![span(1, line, Tone::Later)]));
+    rows.push(row(Band::Plain, vec![span(LABEL_AT, line, Tone::Later)]));
     if s.manager.is_none() && selected.is_some_and(|o| o.def.target.in_block()) {
         let last = rows.len() - 1;
         rows[last] = row(
             Band::Plain,
             vec![span(
-                1,
+                LABEL_AT,
                 "No hooks for this build: the title's settings are not changed.",
                 Tone::Fixed,
             )],
         );
     }
-    rows.push(rule());
     let hints = if s.menu.edit.is_some() {
-        "Left/Right choose   A/Enter set   B/Esc cancel"
+        "Left/Right choose     Enter set     Esc cancel"
     } else {
-        "Up/Down move   Left/Right page   A/Enter change   B/Esc close   F10 hide"
+        "Up/Down move     Left/Right tab     Enter change     Esc close"
     };
-    rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
-    // GIMZZY: author notice (GPL-3.0 section 7(b), COPYRIGHT-GIMZZY.txt).
-    rows.push(row(Band::Plain, vec![span(1, "GIMZZY build", Tone::Dim)]));
+    finish(rows, hints);
+}
+
+fn finish(mut rows: Vec<Row>, hints: &str) {
+    rows.push(rule());
+    rows.push(row(Band::Plain, vec![span(LABEL_AT, hints, Tone::Dim)]));
     overlay::show(Panel {
         columns: COLUMNS,
         rows,
     });
+}
+
+#[cfg(test)]
+mod tab_tests {
+    use super::*;
+
+    #[test]
+    fn every_page_has_a_tab_a_cursor_and_room() {
+        let menu = Menu::default();
+        assert_eq!(menu.cursor.len(), PAGES.len());
+        assert_eq!(menu.top.len(), PAGES.len());
+        let tabs: usize = PAGES.iter().map(|&p| tab_name(p).len() + 2 + usize::from(TAB_GAP)).sum();
+        assert!(1 + tabs <= usize::from(COLUMNS));
+        for def in larp_game::settings::SETTINGS {
+            let lines = wrap(def.about, usize::from(COLUMNS - 2)).len();
+            assert!(lines <= 8, "{}: {lines} lines", def.key);
+        }
+    }
 }

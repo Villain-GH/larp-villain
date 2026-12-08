@@ -1,3 +1,4 @@
+//! Taken from Darner (`crates/darner-gpu/src/streamline/abi.rs`, GPL-3.0-or-later),
 //! a fork of the same base as this layer; unchanged but for this note.
 //!
 //! The part of NVIDIA Streamline's C ABI this crate calls (SDK 2.14, the

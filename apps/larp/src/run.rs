@@ -41,7 +41,12 @@ pub fn run(
     // pipeline (`larp_gpu::pipeline`, "wait for every pipeline").
     if let Some(heartbeat) = larp_loader::watchdog_heartbeat(image.base(), &prepared.original_hash) {
         larp_hle::modules::d3d12x::feed_watchdog_at(heartbeat);
+        // And from a stall watcher while a wait of ours is open
+        // (`LARP_FEED_ON_STALL=report|1`; unset: nothing).
+        larp_hle::stallfeed::our_waits_from(larp_hle::stallfeed::layer_waits);
+        larp_hle::stallfeed::start(heartbeat);
     }
+    quiet_title_watchdog(image.base(), &prepared.original_hash);
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
     // whole run (two blocks of 114.7 MB each for the title, in
@@ -50,7 +55,6 @@ pub fn run(
     drop(original);
     larp_hle::runtime::set_main_image(image.base());
     larp_hle::runtime::set_image_path(image.base(), exe);
-    larp_hle::modules::kernel::set_title_args(exe, title_args);
     println!(
         "mapped at      {:#x} (preferred {:#x})",
         image.base(),
@@ -124,12 +128,29 @@ pub fn run(
     larp_hle::modules::placement::start();
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
+    // GIMZZY: F10 > Misc > Intro video keeps the intro the launcher would skip. After the settings,
+    // which set LARP_INTRO; before any title code reads its arguments.
+    let intro = std::env::var("LARP_INTRO").is_ok_and(|v| v.trim() == "1");
+    let title_args: Vec<String> =
+        title_args.iter().filter(|a| !(intro && a.eq_ignore_ascii_case("-skipToIIS"))).cloned().collect();
+    larp_hle::modules::kernel::set_title_args(exe, &title_args);
     larp_loader::report_crashes();
+    // `LARP_PATCH_CLZERO` / `LARP_PATCH_WAITS`: console instructions replaced at their first fault.
+    larp_loader::patches_start(image.base());
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    // Panics in hook bodies caught and counted (`LARP_HOOK_CATCH=report|1`).
+    // The driving camera's auto-centre (LARP_VEHICLE_AUTO_CENTER).
+    // SAFETY: the mapped title image, and no title thread runs yet.
+    unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    larp_hle::hookguard::start();
+    larp_loader::crash_lines_from(larp_hle::hookguard::crash_lines);
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::runtime::use_console_timers();
     // Every thread's stack when the title stops for good (the stall observer).
     larp_hle::modules::d3d12x::stacks_at_stall(larp_loader::dump_stacks);
+    larp_loader::crash_lines_from(larp_hle::stallstacks::crash_lines);
+    larp_hle::stallstacks::names_from(larp_hle::modules::waits::hook_names);
+    larp_hle::stallstacks::title_image(&hash, image.base());
     #[cfg(feature = "diagnostics")]
     diagnostics();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
@@ -141,6 +162,7 @@ pub fn run(
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
+    larp_hle::mouselook::install_for(&hash, image.base());
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());
@@ -151,6 +173,12 @@ pub fn run(
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
+    crate::hooks::first_person(&hash, image.base());
+    // An output the title does not list (21:9, 32:9) made one of its display modes.
+    if matches!(console, Console::SeriesX) {
+        crate::display_mode::install(&hash, image.base(), larp_hle::settings::output_size());
+    }
+    back_buffer_pool_check(image.base());
     keyboard_and_mouse(&hash, &image);
     crate::hooks::rain_height_range(&hash, image.base());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
@@ -164,22 +192,55 @@ pub fn run(
     // LARP_MANUAL=0 leaves it out).
     // SAFETY: the image stays mapped, and no title code has run yet.
     unsafe { larp_hle::manual_gearbox::install(image.base()) };
-    // The UI surface pool for an output other than 3840x2160 (else the title's UI setup asserts).
-    if let Some(out) = larp_hle::settings::output_size() {
-        let size = image.info().size_of_image as usize;
-        // SAFETY: the image stays mapped and nothing of it has run yet.
-        match unsafe { larp_loader::ui_pool::apply(image.base(), size, out) } {
-            larp_loader::ui_pool::Pool::Stock => {}
-            larp_loader::ui_pool::Pool::Sized(bytes) => {
-                println!("ui pool        {}x{} output: the UI surfaces' pool is {:#x} bytes", out.0, out.1, bytes);
-            }
-            larp_loader::ui_pool::Pool::Left(why) => println!("ui pool        not sized for {}x{}: {why}", out.0, out.1),
-        }
-    }
     // First person as a fourth View step (on unless LARP_FIRST_PERSON=0; off: the title is not touched).
     let size = image.info().size_of_image as usize;
     // SAFETY: the image stays mapped and nothing of it has run yet.
-    unsafe { larp_loader::first_person::apply_asked(image.base(), size) };
+    if unsafe { larp_loader::first_person::apply_asked(image.base(), size) } == Some(larp_loader::first_person::Hooked::Done) {
+        // GIMZZY's own first-person view (the `first_person` option, F6) writes the same view mode:
+        // with ours in, it stays off.
+        larp_hle::firstperson::disable();
+        println!("first person: GIMZZY's own first-person view is off (View's fourth step is in)");
+    }
+    // `LARP_GRAPH_NODES=report` (unset: nothing placed): which node or child
+    // job a long task-graph join waited for. Report only. Also places
+    // `LARP_JOIN_WAKE=report|1|all` (unset: nothing placed), which shares
+    // the join's entry hook (larp-hle joinwake.rs).
+    // SAFETY: the image is mapped at its base and no title code runs yet.
+    unsafe { larp_hle::graphnodes::install(&hash, image.base()) };
+    // The range allocator's slot resize under its own lock
+    // (`LARP_RANGE_LOCK=report|1`; unset: nothing placed).
+    // SAFETY: the image is mapped at its base and no title code runs yet.
+    unsafe { larp_hle::rangelock::install(&hash, image.base()) };
+    // The stuck weather (`LARP_WEATHER_FIX=report|classic`; unset: nothing
+    // placed). Known build only, eleven sites compared first, all or
+    // nothing (sov87/larp-weather-fix).
+    // SAFETY: the image is mapped at its base and no title code runs yet.
+    unsafe { crate::weather::install(&hash, image.base()) };
+    // No vignette when aiming or moving fast, no lens flare (LARP_NO_AIM_VIGNETTE, LARP_NO_LENS_FLARE).
+    crate::effects::install(image.base(), image.info().size_of_image as usize);
+    larp_hle::modules::gameinput::install_dualsense();
+    // The moving benchmark (`LARP_DRIVE_BENCH=1`; unset: nothing installed or started).
+    // SAFETY: the image is mapped at its base and no title code runs yet.
+    unsafe { larp_hle::benchfly::install(image.base()) };
+    // Last of the hooks in the title's code, so that their byte checks see
+    // what every other hook left: the record-set guard
+    // (`LARP_RECSET_GUARD=report|1`), then its tripwire
+    // (`LARP_RECSET_CHECK=1|full|poison`). Unset: nothing is changed. Only
+    // for the build the hook tables know; every byte relied on is compared
+    // first and nothing is placed on a difference.
+    {
+        let known = larp_game::hooks::hooks(&hash).is_some();
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image is mapped at its base, `size` bytes, and no
+        // title code runs yet.
+        unsafe {
+            larp_hle::recguard::install(image.base(), size, known);
+            larp_hle::recset::install(image.base(), size, known);
+        }
+        // `LARP_BUCKET_CANARY=report` (unset: nothing): reads the title's
+        // draw-bucket table once a frame; changes nothing.
+        larp_hle::titlewatch::canary_install(image.base(), known);
+    }
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -197,15 +258,19 @@ pub fn run(
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");
+    larp_hle::hookguard::exit_summary();
     Ok(())
 }
 
-/// Unless `LARP_KEYBOARD=0`: mouse look, and keyboard and mouse pictures in place of
+/// `LARP_KEYBOARD=1`: mouse look, and keyboard and mouse pictures in place of
 /// the title's gamepad button prompts (both ported from Darner).
 fn keyboard_and_mouse(hash: &str, image: &larp_loader::LoadedImage) {
     use larp_core::pad::{PadControl, fallback_key};
     use larp_game::prompts;
-    if !larp_hle::modules::mouselook::enabled() {
+    // GIMZZY: the keyboard bindings of bindings.ini (the newer path), else the older LARP_KEYBOARD=1 one.
+    let bound = larp_hle::modules::gameinput::mnk::prompt_keys();
+    let playstation = prompts::hook::playstation_wanted();
+    if bound.is_none() && !larp_hle::modules::mouselook::enabled() && !playstation {
         return;
     }
     // The one executable whose offsets these are.
@@ -214,29 +279,34 @@ fn keyboard_and_mouse(hash: &str, image: &larp_loader::LoadedImage) {
         return;
     }
     // The keys of the stand-in pad, with the mouse's buttons first where they do the same.
-    let keys = PadControl::ALL
-        .iter()
-        .map(|&control| {
-            let key = match control {
-                PadControl::RightTrigger => 0x01,
-                PadControl::LeftTrigger => 0x02,
-                other => fallback_key(other),
-            };
-            (control, vec![key])
-        })
-        .collect();
+    let keys = bound.clone().unwrap_or_else(|| {
+        PadControl::ALL
+            .iter()
+            .map(|&control| {
+                let key = match control {
+                    PadControl::RightTrigger => 0x01,
+                    PadControl::LeftTrigger => 0x02,
+                    other => fallback_key(other),
+                };
+                (control, vec![key])
+            })
+            .collect()
+    });
     prompts::use_bound_keys(keys);
     let offsets = prompts::HookOffsets {
         movie_address_builder: prompts::PointerOffset(0x62f_3388),
         string_assign: prompts::CodeOffset(0xeb_ba60),
     };
     // SAFETY: the executable's hash matched, imports are bound and no title thread runs yet.
-    match unsafe { prompts::hook::install(image, offsets, prompts::Style::KeyCaps) } {
+    match unsafe { prompts::hook::install(image, offsets, if playstation { prompts::Style::PlayStation } else { prompts::Style::KeyCaps }) } {
         Ok(()) => println!("prompts        keyboard and mouse: hook placed"),
         Err(refused) => println!("prompts        gamepad pictures: {refused}"),
     }
-    // SAFETY: as above.
-    unsafe { larp_hle::modules::mouselook::install(image.base()) };
+    // (The older mouse look only where it was asked for; the bindings' own look is `larp_hle::mouselook`.)
+    if bound.is_none() && larp_hle::modules::mouselook::enabled() {
+        // SAFETY: as above.
+        unsafe { larp_hle::modules::mouselook::install(image.base()) };
+    }
 }
 
 /// The title's calls into the console's ray-tracing structure builder
@@ -337,13 +407,45 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     if crate::hooks::upscaler_mode(image.base(), &mode) {
         // Frame generation goes by the upscaler dispatch's inputs.
         crate::hooks::camera_source(hash, image.base());
-        // Each generator's answer: NGX's where DLSS's prepare made it
-        // ready, AMD's where its runtime loads (`larp_hle::ffx::prepare`).
+        // Each generator's answer: DLSS's where Streamline is set up,
+        // AMD's where its runtime loads (`larp_hle::ffx::prepare`).
         for line in larp_hle::dlssfg::prepare() {
             println!("dlss           {line}");
         }
     }
     Ok(())
+}
+
+/// Local change. The title's UI set-up (title+0x247ad10) makes two 3840x2160 UI surfaces (the UI is
+/// authored at 4K) and two surfaces of the output's size in one pool whose size is an immediate
+/// (`mov eax, 0x5200000` at +0x247ad45, `mov ecx, 0x4000000` at +0x247ad4a; a `cmovne` picks one), and
+/// then stops (`int3` at +0x247af2d) when the surfaces overrun it by 2 MB or more. Those sizes fit the
+/// stock 4K output only; at any other output the pool is made to fit: twice a 4K surface and twice an
+/// output surface (RGBA8 in 64 KB tiles of 128x128 pixels), rounded up to 2 MB. Placed only where those
+/// exact instructions are, and only when the output is not 3840x2160.
+fn back_buffer_pool_check(base: usize) {
+    let Some((w, h)) = larp_hle::settings::output_size().filter(|&s| s != (3840, 2160)) else {
+        return;
+    };
+    let surface = |w: u32, h: u32| u64::from(w.div_ceil(128)) * u64::from(h.div_ceil(128)) * 0x1_0000;
+    let pool = (2 * surface(3840, 2160) + 2 * surface(w, h)).div_ceil(0x20_0000) * 0x20_0000;
+    let Ok(pool) = u32::try_from(pool) else { return };
+    let mut ok = true;
+    for (rva, op, stock) in [(0x247_ad45usize, 0xb8u8, 0x0520_0000u32), (0x247_ad4a, 0xb9, 0x0400_0000)] {
+        let mut old = [op, 0, 0, 0, 0];
+        old[1..].copy_from_slice(&stock.to_le_bytes());
+        let mut new = [op, 0, 0, 0, 0];
+        new[1..].copy_from_slice(&pool.to_le_bytes());
+        // SAFETY: the bytes are compared before the write (one whole instruction of the same length),
+        // and the title does not run yet.
+        if let Err(e) = unsafe { larp_loader::patch(base + rva, &old, &new) } {
+            tracing::warn!("ui pool: title+{rva:#x} left as it is: {e}");
+            ok = false;
+        }
+    }
+    if ok {
+        tracing::info!("ui pool: sized {pool:#x} bytes for a {w}x{h} output (stock 0x5200000 / 0x4000000)");
+    }
 }
 
 /// The debugging aids (README): scheduled stack dumps.
@@ -475,5 +577,35 @@ impl LoaderLock {
             self.free.notify_one();
         }
         result
+    }
+}
+
+/// `LARP_TITLE_WATCHDOG=0`: the title's watchdog is told to quit. It ends
+/// the process when its heartbeat has not changed for 30 one-second ticks,
+/// by writing to address 0 (`+0x23cf683`, which reads as a crash); larp
+/// feeds the heartbeat while a draw waits for its pipeline, but a stall
+/// elsewhere (stream-in, a long driver call) still trips it. In
+/// VIctory-NVIDIA every run on an RTX 5060 Laptop that ended at
+/// `+0x23cf683` had stood 30 s with its frames stopped first. The flag is
+/// set again every half second, as the title may clear it while it starts.
+/// Off by default: with it a real hang stays a hang instead of ending.
+fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) {
+    if !std::env::var("LARP_TITLE_WATCHDOG").is_ok_and(|v| v.trim() == "0") {
+        return;
+    }
+    let Some(flag) = larp_loader::watchdog_quit_flag(base, hash) else {
+        eprintln!("LARP_TITLE_WATCHDOG=0: the title's watchdog is not where it is in 1.0.2.1; left alone");
+        return;
+    };
+    eprintln!("LARP_TITLE_WATCHDOG=0: the title's 30 s watchdog is told to quit");
+    let started = std::thread::Builder::new().name("larp-watchdog-off".to_owned()).spawn(move || loop {
+        // SAFETY: a byte of the image's writable data (the flag the
+        // watchdog reads), found by `watchdog_quit_flag`.
+        let byte = unsafe { &*(flag as *const std::sync::atomic::AtomicU8) };
+        byte.fetch_or(1, std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    });
+    if let Err(error) = started {
+        eprintln!("LARP_TITLE_WATCHDOG=0: the title's watchdog could not be told to quit: {error}");
     }
 }

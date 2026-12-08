@@ -58,8 +58,10 @@ const TRIGGER_DOWN: i16 = 16384;
 const SDL_INIT_GAMEPAD: u32 = 0x2000;
 
 /// `SDL_GamepadButton` by position (south: Xbox A, PlayStation cross), and
-/// our bit for it. Not given to the title: guide, touchpad, paddles, misc.
-const BUTTONS: [(c_int, u32); 14] = [
+/// our bit for it. Touchpad click (20) maps to `VIEW` alongside Back (4),
+/// matching native PlayStation HID (`super::playstation`). Not given to the
+/// title: guide, paddles, misc.
+const BUTTONS: [(c_int, u32); 15] = [
     (0, A), // south
     (1, B), // east
     (2, X), // west
@@ -74,6 +76,7 @@ const BUTTONS: [(c_int, u32); 14] = [
     (12, DOWN),
     (13, LEFT),
     (14, RIGHT),
+    (20, VIEW), // touchpad click
 ];
 /// `SDL_GamepadAxis`: left x and y, right x and y, left and right trigger.
 const AXES: usize = 6;
@@ -135,6 +138,24 @@ api! {
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
+    set_gamepad_led: c"SDL_SetGamepadLED" => unsafe extern "C" fn(Gamepad, u8, u8, u8) -> bool,
+    send_gamepad_effect: c"SDL_SendGamepadEffect" => unsafe extern "C" fn(Gamepad, *const c_void, c_int) -> bool,
+}
+
+/// GIMZZY: DualSense extras, `LARP_DS_LIGHTBAR=RRGGBB` sets the
+/// lightbar at the connect; the title's own effects follow it ([`Pads::effects`]).
+fn dualsense_extras(api: &Api, gamepad: Gamepad, name: &str) {
+    if !name.to_ascii_lowercase().contains("dualsense") {
+        return;
+    }
+    // Unset: the PlayStation version's magenta; `off` leaves the bar alone.
+    let hex = std::env::var("LARP_DS_LIGHTBAR").unwrap_or_else(|_| "ff0090".to_owned());
+    if let Ok(rgb) = u32::from_str_radix(hex.trim().trim_start_matches('#'), 16)
+    {
+        // SAFETY: an open gamepad.
+        let ok = unsafe { (api.set_gamepad_led)(gamepad, (rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8) };
+        tracing::info!(ok, "host pads: DualSense lightbar {hex}");
+    }
 }
 
 impl Api {
@@ -321,6 +342,9 @@ struct Pad {
     raw: Raw,
     /// The speeds being held, and when they were last sent.
     rumble: Option<((u16, u16), Instant)>,
+    dualsense: bool,
+    triggers: super::playstation::Triggers,
+    lightbar: Option<[u8; 3]>,
 }
 
 /// A pad's state as SDL gives it: our button bits, the axes.
@@ -330,15 +354,19 @@ struct Raw {
     axes: [i16; AXES],
 }
 
+fn buttons_from(mut pressed: impl FnMut(c_int) -> bool) -> u32 {
+    BUTTONS
+        .iter()
+        .filter(|&&(button, _)| pressed(button))
+        .fold(0, |all, (_, bit)| all | bit)
+}
+
 impl Raw {
     fn read(api: &Api, gamepad: Gamepad) -> Raw {
         // SAFETY: an open gamepad and SDL's button and axis numbers.
         unsafe {
             Raw {
-                buttons: BUTTONS
-                    .iter()
-                    .filter(|&&(button, _)| (api.get_gamepad_button)(gamepad, button))
-                    .fold(0, |all, (_, bit)| all | bit),
+                buttons: buttons_from(|button| (api.get_gamepad_button)(gamepad, button)),
                 axes: std::array::from_fn(|axis| (api.get_gamepad_axis)(gamepad, axis as c_int)),
             }
         }
@@ -429,6 +457,7 @@ impl Thread<'_> {
         self.plug();
         self.read();
         self.rumble();
+        self.effects();
     }
 
     /// Closes the pads that went, opens those that came.
@@ -447,8 +476,12 @@ impl Thread<'_> {
             tracing::info!(slot, "host pads: disconnected: {}", pad.name);
             // SAFETY: an open gamepad, closed once.
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
+            let was_dualsense = self.pads[slot].as_ref().is_some_and(|p| p.dualsense);
             self.pads[slot] = None;
             lock(&self.shared.pads)[slot] = None;
+            if was_dualsense && !self.pads.iter().flatten().any(|p| p.dualsense) {
+                super::playstation::connected(false);
+            }
         }
         self.refused.retain(|id| listed.contains(id));
         for id in listed {
@@ -472,6 +505,11 @@ impl Thread<'_> {
             // SAFETY: an open gamepad; its name or null.
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
             tracing::info!(slot, "host pads: connected: {name}");
+            dualsense_extras(&self.api, gamepad, &name);
+            let dualsense = name.to_ascii_lowercase().contains("dualsense");
+            if dualsense {
+                super::playstation::connected(true);
+            }
             let raw = Raw::read(&self.api, gamepad);
             self.pads[slot] = Some(Pad {
                 id,
@@ -479,6 +517,9 @@ impl Thread<'_> {
                 name,
                 raw,
                 rumble: None,
+                dualsense,
+                triggers: Default::default(),
+                lightbar: None,
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);
             lock(&self.shared.pads)[slot] = Some(Snapshot {
@@ -554,6 +595,38 @@ impl Thread<'_> {
         }
     }
 
+    /// The title's trigger effects and light bar colour to each DualSense, when they change.
+    fn effects(&mut self) {
+        let wanted = super::playstation::triggers();
+        let colour = super::playstation::lightbar();
+        for pad in self.pads.iter_mut().flatten().filter(|p| p.dualsense) {
+            let send = super::playstation::resolve_trigger_transition(pad.triggers, wanted);
+            if send != pad.triggers {
+                pad.triggers = send;
+                // The report's effects state (47 bytes): enable bits at 0 (0x04 right trigger,
+                // 0x08 left), the right effect at 10, the left at 21.
+                let mut effects = [0u8; 47];
+                for (bit, at, effect) in [(0x04u8, 10usize, send.right), (0x08, 21, send.left)] {
+                    if effect[0] != 0 {
+                        effects[0] |= bit;
+                        effects[at..at + 11].copy_from_slice(&effect);
+                    }
+                }
+                if effects[0] != 0 {
+                    // SAFETY: an open gamepad; 47 bytes.
+                    unsafe { (self.api.send_gamepad_effect)(pad.gamepad, effects.as_ptr().cast(), 47) };
+                }
+            }
+            if let Some([r, g, b]) = colour
+                && pad.lightbar != colour
+            {
+                pad.lightbar = colour;
+                // SAFETY: an open gamepad.
+                unsafe { (self.api.set_gamepad_led)(pad.gamepad, r, g, b) };
+            }
+        }
+    }
+
     /// Closes the pads and stops SDL.
     fn stop(&mut self) {
         for pad in self.pads.iter_mut().filter_map(Option::take) {
@@ -575,5 +648,38 @@ fn pump() {
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn touchpad_click_and_back_both_map_to_view() {
+        const SDL_GAMEPAD_BUTTON_BACK: c_int = 4;
+        const SDL_GAMEPAD_BUTTON_TOUCHPAD: c_int = 20;
+
+        assert_eq!(buttons_from(|b| b == SDL_GAMEPAD_BUTTON_TOUCHPAD), VIEW);
+        assert_eq!(buttons_from(|b| b == SDL_GAMEPAD_BUTTON_BACK), VIEW);
+        assert_eq!(
+            buttons_from(|b| b == SDL_GAMEPAD_BUTTON_TOUCHPAD || b == SDL_GAMEPAD_BUTTON_BACK),
+            VIEW
+        );
+
+        let raw = Raw {
+            buttons: buttons_from(|b| b == SDL_GAMEPAD_BUTTON_TOUCHPAD),
+            axes: [0; AXES],
+        };
+        assert_eq!(raw.state().buttons, VIEW);
+        // XINPUT_GAMEPAD_BACK (0x0020) is reflected in edge-line `down()`.
+        assert_eq!(raw.down(), 0x0020);
+    }
+
+    #[test]
+    fn unmapped_sdl_buttons_do_not_leak_bits() {
+        // Guide (5), Misc1 (15), Paddles (16..=19), Misc2+ (21..=25).
+        assert_eq!(buttons_from(|b| matches!(b, 5 | 15..=19 | 21..=25)), 0);
+        assert_eq!(buttons_from(|b| b == 0 || b == 6 || b == 20), A | MENU | VIEW);
     }
 }

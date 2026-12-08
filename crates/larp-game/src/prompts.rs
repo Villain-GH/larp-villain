@@ -211,22 +211,6 @@ fn key_label(virtual_key: u8) -> Option<&'static str> {
 /// prompt for forward shows Z, the key pressed, not W. Unset: the US letters.
 static PRINTED: OnceLock<[u8; 26]> = OnceLock::new();
 
-/// GIMZZY: whether the player's last input came from a controller. The
-/// title's own button pictures are then left as they are.
-static CONTROLLER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Says which the player is using: a controller, or keyboard and mouse.
-pub fn use_controller_pictures(controller: bool) {
-    if CONTROLLER.swap(controller, std::sync::atomic::Ordering::Relaxed) != controller {
-        println!("prompts        now {}", if controller { "controller" } else { "keyboard and mouse" });
-    }
-}
-
-/// Whether controller pictures are wanted now.
-pub(crate) fn controller_pictures() -> bool {
-    CONTROLLER.load(std::sync::atomic::Ordering::Relaxed)
-}
-
 /// Has the prompts name letters as `printed` gives them (`gameinput::printed_letters`).
 /// Called before the hook is placed; `false` when given already.
 pub fn use_printed_letters(printed: [u8; 26]) -> bool {
@@ -698,7 +682,7 @@ mod tests {
         use PadControl as C;
         let move_right_stick = [C::RightStickUp, C::RightStickLeft];
         assert_eq!(input_labels(&move_right_stick), Some(vec!["I", "J"]));
-        assert_eq!(input_labels(&[C::RightStick]), Some(vec!["C"]));
+        assert_eq!(input_labels(&[C::RightStick]), Some(vec!["H"]));
     }
 
     /// A square half an em wide on the baseline, clockwise with y up.
@@ -997,14 +981,26 @@ mod tests {
         let redrawn = key_caps(&icon_movie(&known_icons()), &no_arrows).unwrap();
 
         // Icons 4 to 11 are the direction pad's, on the arrow keys.
-        // GIMZZY: the d-pad's right is E, so its own icon (7) is drawn.
-        redrawn_only(&redrawn, |id| !(4..=11).contains(&(id / 100)) || id / 100 == 7);
+        redrawn_only(&redrawn, |id| !(4..=11).contains(&(id / 100)));
     }
 
     #[test]
-    fn shift_labels_the_a_button_and_r_the_b_button() {
-        assert_eq!(key_label(fallback_key(PadControl::A)), Some("Shift"));
-        assert_eq!(key_label(fallback_key(PadControl::B)), Some("R"));
+    fn the_enter_key_labels_the_a_button_and_backspace_the_b_button() {
+        let only = |wanted: char| {
+            move |character: char| {
+                if character == wanted {
+                    square(character)
+                } else {
+                    None
+                }
+            }
+        };
+
+        let enter = key_caps(&icon_movie(&known_icons()), &only('\u{21B5}')).unwrap();
+        let backspace = key_caps(&icon_movie(&known_icons()), &only('\u{232B}')).unwrap();
+
+        redrawn_only(&enter, |id| id / 100 == 30);
+        redrawn_only(&backspace, |id| id / 100 == 31);
         assert_eq!(key_label(VK_RETURN), Some("\u{21B5}"));
         assert_eq!(key_label(VK_BACK), Some("\u{232B}"));
         assert_eq!(controls(30), Some(&[PadControl::A][..]));
@@ -1022,7 +1018,7 @@ mod tests {
         key_caps(&icon_movie(&known_icons()), &counting).unwrap();
 
         // Arrows 4, letters 16, "Esc" and "Tab" 5 more, Enter and Backspace 2.
-        assert_eq!(asked.get(), 32);
+        assert_eq!(asked.get(), 27);
     }
 
     #[test]
@@ -1050,7 +1046,7 @@ mod tests {
         // Not bound (the right stick is the mouse): the gamepad picture stays.
         assert_eq!(labels_for(Some(&bound), &[PadControl::RightStickUp]), None);
         // Without bindings, the stand-in pad's keys.
-        assert_eq!(labels_for(None, &[PadControl::A]), Some(vec!["Shift"]));
+        assert_eq!(labels_for(None, &[PadControl::A]), Some(vec!["\u{21B5}"]));
     }
 
     fn line(x: i32, y: i32) -> Edge {

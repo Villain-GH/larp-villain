@@ -11,13 +11,25 @@
 //! Resolution order for every import: an implementation in [`modules`],
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
+pub mod benchfly;
+pub mod graphnodes;
 mod host;
 pub mod manual_gearbox; // Manual 6: the player's gearbox (B+X switch; LARP_MANUAL)
+pub mod hookguard;
+mod joinwake;
+pub mod vehicle;
 pub mod modules;
+pub mod mouselook;
 mod registry;
 pub mod rainrange;
+/// `LARP_RANGE_LOCK=report|1`: the range allocator's slot resize under its
+/// own lock (a hang the title's watchdog ends).
+pub mod rangelock;
+pub mod recguard;
+pub mod recset;
 pub mod runtime;
 pub mod settings;
+pub mod stallfeed;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
@@ -33,6 +45,8 @@ pub use larp_gpu::console;
 pub use larp_gpu::copyback;
 pub use larp_gpu::descriptor::translate_as_host;
 pub use larp_gpu::reflex;
+pub use larp_gpu::nvprofile;
+pub use larp_gpu::queue::ahead;
 pub use modules::xmem::alias_pool_pages;
 pub use larp_gpu::title_wc_heap;
 pub use larp_gpu::wcdemand;
@@ -48,8 +62,11 @@ pub use larp_gpu::pager;
 pub use larp_gpu::pieces;
 pub use larp_gpu::streamed;
 pub use larp_gpu::tablefill;
+pub mod firstperson;
 pub use larp_gpu::texevents;
 pub use larp_gpu::wcheap;
+pub use larp_gpu::titlewatch;
+pub use larp_gpu::stallstacks;
 
 use larp_loader::{ImportResolver, Provenance, Resolution};
 use larp_pe::ImportSymbol;

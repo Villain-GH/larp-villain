@@ -1,3 +1,4 @@
+// GIMZZY - modified build, 2026-12-05. SPDX-License-Identifier: GPL-3.0-or-later
 //! Static TLS of an executable mapped as a DLL.
 //!
 //! An exe always gets TLS index 0, so title code reaches its thread-local
@@ -147,6 +148,10 @@ fn thunks(block: *mut u8, index: u32) -> Result<usize> {
             "VirtualProtect(TLS thunks) failed: {}",
             std::io::Error::last_os_error()
         );
+    }
+    // The block now contains executable code; flush it before the first call.
+    unsafe {
+        FlushInstructionCache(GetCurrentProcess(), block as _, 4096);
     }
     Ok(block as usize)
 }

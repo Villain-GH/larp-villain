@@ -17,6 +17,10 @@ use windows::core::PCSTR;
 use super::{Shader, Translated};
 use crate::host::host;
 
+#[cfg(test)]
+#[path = "host/tests.rs"]
+mod tests;
+
 /// A stream's graphics state, owned (the title's stream lives only for the
 /// creation call). Subobjects the stream leaves out keep D3D12's defaults.
 pub(crate) struct GraphicsState {
@@ -267,10 +271,27 @@ impl GraphicsState {
         )
     }
 
+    /// Whether it has an input layout (vertex input; `make::first`'s classes).
+    pub(crate) fn has_inputs(&self) -> bool {
+        !self.inputs.is_empty()
+    }
+
     /// The targets it draws to, as text: their formats and the depth
     /// format (`make::listed`'s choice of quad mask variants).
     pub(crate) fn target_set(&self) -> String {
         format!("{:?} {}", self.targets, self.depth_format.0)
+    }
+
+    /// Whether the draws are a pass over the screen (DILIH's `screen_pass`):
+    /// no vertex input, no depth or stencil test, a target, triangles. Such
+    /// passes fill what later passes and frames read, so one is never
+    /// skipped while its pipeline is made (`make::ready`).
+    pub(crate) fn screen_pass(&self) -> bool {
+        self.inputs.is_empty()
+            && (self.depth_format == DXGI_FORMAT_UNKNOWN
+                || !self.depth.DepthEnable.as_bool() && !self.depth.StencilEnable.as_bool())
+            && self.targets.NumRenderTargets > 0
+            && self.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
     }
 
     fn depth1(&self) -> D3D12_DEPTH_STENCIL_DESC1 {
@@ -328,6 +349,26 @@ pub(crate) struct Input {
     pub(crate) offset: u32,
     pub(crate) format: u32,
     pub(crate) per_instance: bool,
+}
+
+/// Keep per-vertex inputs contiguous by slot so rectangle draws can borrow
+/// each slot's inputs without rebuilding a filtered heap vector. D3D12 limits
+/// input layouts to 32 elements, so compact byte ranges are sufficient.
+fn input_layout(mut inputs: Vec<Input>) -> (Arc<[Input]>, [(u8, u8); 32]) {
+    inputs.retain(|input| !input.per_instance);
+    inputs.sort_by_key(|input| input.slot);
+
+    let mut ranges = [(0, 0); 32];
+    let mut cursor = 0;
+    for (slot, range) in ranges.iter_mut().enumerate() {
+        let start = cursor;
+        while cursor < inputs.len() && inputs[cursor].slot == slot as u32 {
+            cursor += 1;
+        }
+        *range = (start as u8, cursor as u8);
+    }
+
+    (inputs.into(), ranges)
 }
 
 /// The console's own primitive topology types.
@@ -522,7 +563,8 @@ pub(crate) struct HostPipeline {
     pub(crate) stages: Vec<Stage>,
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
-    pub(crate) inputs: Vec<Input>,
+    pub(crate) inputs: Arc<[Input]>,
+    pub(crate) input_ranges: [(u8, u8); 32],
     /// Has the geometry stage that completes the console's rectangles
     /// (`larp_shader::emit::rect_list_gs`): its rectangle draws go out
     /// as the title gives them, three vertices a rectangle.
@@ -544,6 +586,47 @@ pub(crate) struct HostPipeline {
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+}
+
+/// How [`with_rect_fallback`] ended.
+#[derive(Debug)]
+enum Fallback<T> {
+    /// Made, with the rectangle geometry stage if the `bool`.
+    Made(T, bool),
+    /// Its blob is on disk: not made now (`super::blobs::unless_on_disk`),
+    /// and not refused.
+    PassedOver,
+    /// The host refused it.
+    Refused(windows::core::Error),
+}
+
+/// A graphics pipeline by `make(with_gs)`: with the rectangle geometry
+/// stage if `gs`, once more without it (after `retrying`) if the host
+/// refused that. A creation `passed_over` says was passed over, the first
+/// or the one without the geometry stage, is neither tried again nor
+/// refused.
+fn with_rect_fallback<T>(
+    gs: bool,
+    mut make: impl FnMut(bool) -> windows::core::Result<T>,
+    passed_over: impl Fn() -> bool,
+    retrying: impl FnOnce(),
+) -> Fallback<T> {
+    let made = make(gs);
+    if made.is_err() && passed_over() {
+        return Fallback::PassedOver;
+    }
+    let (made, gs) = match made {
+        Err(_) if gs => {
+            retrying();
+            (make(false), false)
+        }
+        made => (made, gs),
+    };
+    match made {
+        Ok(pso) => Fallback::Made(pso, gs),
+        Err(_) if passed_over() => Fallback::PassedOver,
+        Err(e) => Fallback::Refused(e),
+    }
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -621,6 +704,9 @@ impl HostPipeline {
         // signature is made.
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
         let mut samplers = Vec::new();
+        // DelusionFix: the samplers' places are part of a blob's name (`super::samplers`).
+        let mut sampler_places: Vec<u8> = Vec::new();
+        let mut cache_blob = true;
         let mut bound = Vec::new();
         for &(shader, visibility, quad) in &stages {
             let translated = translation(shader, quad)?;
@@ -729,6 +815,10 @@ impl HostPipeline {
                     });
                 }
             }
+            match super::samplers::places(&t.static_samplers) {
+                Some(places) => sampler_places.extend(places),
+                None => cache_blob = false,
+            }
             for (n, s) in t.static_samplers.iter().enumerate() {
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
                     Filter: D3D12_FILTER(s.filter as i32),
@@ -748,21 +838,26 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
-        let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
+        let (root, mut root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
                 return None;
             }
         };
+        root_blob.extend(sampler_places);
+        if !cache_blob {
+            root_blob.extend(super::blobs::NO_BLOB);
+        }
+        // The host code of each stage, held until the pipeline is made
+        // (`LARP_MEM` may have let it go: read back here, `crate::memman`).
+        let dxils: Vec<Option<crate::memman::Code<'_>>> =
+            stages.iter().map(|&(s, _, quad)| translation(s, quad).map(Translated::dxil)).collect();
         let code = |i: usize| {
-            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
-                D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
-                },
-            )
+            dxils.get(i).and_then(Option::as_ref).map_or(D3D12_SHADER_BYTECODE::default(), |d| D3D12_SHADER_BYTECODE {
+                pShaderBytecode: d.as_ptr().cast(),
+                BytecodeLength: d.len(),
+            })
         };
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -775,7 +870,6 @@ impl HostPipeline {
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let began = std::time::Instant::now();
             let made = super::blobs::pipeline(
                 &name,
                 "compute",
@@ -785,7 +879,6 @@ impl HostPipeline {
                     host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
                 },
             );
-            slow("compute", began, &shaders);
             let pso = match made {
                 Ok(pso) => pso,
                 Err(e) => {
@@ -804,7 +897,8 @@ impl HostPipeline {
                 stages: bound,
                 name: format!("{shaders:?}"),
                 slots: 0,
-                inputs: Vec::new(),
+                inputs: Vec::new().into(),
+                input_ranges: [(0, 0); 32],
                 rects: false,
                 state: String::new(),
                 samples: 1,
@@ -866,7 +960,8 @@ impl HostPipeline {
                 stages: bound,
                 name: format!("{shaders:?}"),
                 slots: 0,
-                inputs: Vec::new(),
+                inputs: Vec::new().into(),
+                input_ranges: [(0, 0); 32],
                 rects: false,
                 state: String::new(),
                 samples: g.samples.Count.max(1),
@@ -882,9 +977,9 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
-            let ps = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad));
-            let vs = &stages[0].0.translated()?.host.dxil;
-            match larp_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+            let ps = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad)).map(Translated::dxil);
+            let vs = stages[0].0.translated()?.dxil();
+            match larp_shader::emit::rect_list_gs(&vs, ps.as_deref()) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
             }
@@ -954,24 +1049,30 @@ impl HostPipeline {
         // Before the host compiles it: a crash in the driver's compiler
         // leaves this line without the "made" line after it.
         tracing::trace!(?shaders, "host pipeline: creating");
-        let began = std::time::Instant::now();
-        let mut made = make(&desc, &name(rect_gs.as_ref()));
-        slow("graphics", began, &shaders);
-        if made.is_err() && super::blobs::passed_over() {
-            // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
-            return None;
-        }
-        if made.is_err() && rect_gs.is_some() {
-            // The host refused the geometry stage: once more without it.
-            tracing::warn!(?shaders, "host pipeline: refused with the rectangle geometry stage, made again without it");
-            host.log_messages();
-            desc.GS = D3D12_SHADER_BYTECODE::default();
-            rect_gs = None;
-            made = make(&desc, &name(None));
-        }
+        let made = with_rect_fallback(
+            rect_gs.is_some(),
+            |with_gs| {
+                if !with_gs {
+                    desc.GS = D3D12_SHADER_BYTECODE::default();
+                }
+                make(&desc, &name(rect_gs.as_ref().filter(|_| with_gs)))
+            },
+            super::blobs::passed_over,
+            || {
+                tracing::warn!(?shaders, "host pipeline: refused with the rectangle geometry stage, made again without it");
+                host.log_messages();
+            },
+        );
         let pso = match made {
-            Ok(pso) => pso,
-            Err(e) => {
+            Fallback::Made(pso, with_gs) => {
+                if !with_gs {
+                    rect_gs = None;
+                }
+                pso
+            }
+            // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
+            Fallback::PassedOver => return None,
+            Fallback::Refused(e) => {
                 tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                 host.log_messages();
                 return None;
@@ -989,6 +1090,7 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host pipeline: graphics state"
         );
+        let (inputs, input_ranges) = input_layout(g.elements());
         Some(HostPipeline {
             compute: false,
             mesh: false,
@@ -997,7 +1099,8 @@ impl HostPipeline {
             stages: bound,
             name: format!("{shaders:?}"),
             slots: g.slots(),
-            inputs: g.elements(),
+            inputs,
+            input_ranges,
             rects: rect_gs.is_some(),
             samples: g.samples.Count.max(1),
             sample_mask: g.sample_mask,
@@ -1298,11 +1401,51 @@ fn root_signature(
     }
 }
 
-/// Tells of a host pipeline the driver took this long to compile (`began` is when it asked):
-/// the few that keep the pipeline count short of its total at world entry.
-fn slow(kind: &str, began: std::time::Instant, shaders: &dyn std::fmt::Debug) {
-    let took = began.elapsed();
-    if took >= std::time::Duration::from_secs(5) {
-        tracing::info!(kind, s = took.as_secs(), ?shaders, "host pipeline: slow to compile");
+#[cfg(test)]
+mod input_layout_tests {
+    use super::{input_layout, Input};
+
+    #[test]
+    fn groups_per_vertex_inputs_by_slot_and_preserves_order() {
+        let (inputs, ranges) = input_layout(vec![
+            Input {
+                slot: 2,
+                offset: 20,
+                format: 1,
+                per_instance: false,
+            },
+            Input {
+                slot: 0,
+                offset: 0,
+                format: 1,
+                per_instance: false,
+            },
+            Input {
+                slot: 1,
+                offset: 8,
+                format: 1,
+                per_instance: true,
+            },
+            Input {
+                slot: 2,
+                offset: 24,
+                format: 1,
+                per_instance: false,
+            },
+            Input {
+                slot: 1,
+                offset: 12,
+                format: 1,
+                per_instance: false,
+            },
+        ]);
+
+        assert_eq!(ranges[0], (0, 1));
+        assert_eq!(ranges[1], (1, 2));
+        assert_eq!(ranges[2], (2, 4));
+        assert_eq!(ranges[3], (4, 4));
+        let slot_two = usize::from(ranges[2].0);
+        assert_eq!(inputs[slot_two].offset, 20);
+        assert_eq!(inputs[slot_two + 1].offset, 24);
     }
 }

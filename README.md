@@ -2,9 +2,17 @@
 
 # larp-villain
 
-The full larp build with first person, a speedometer (round dial with NOS and fuel or charge bars), the Manual 6 gearbox, mouse and keyboard play, working TV and phone call audio and the water fix, plus fixes for AMD cards. It is the exact tree that was built and played under Proton on AMD (RADV) with the Wine host. Everything below the line is the upstream README.
+The full larp build, built on GIMZZY larp 4.0.4 (source from `GimzzyLarpV4.0.4-Src.zip`), with first person, a speedometer (round dial with NOS and fuel or charge bars), the Manual 6 gearbox, mouse and keyboard play, working TV and phone call audio and the water fix, plus fixes for AMD cards. It is the exact tree that was built and played under Proton on AMD (RADV) with the Wine host. Everything below the line is the upstream README.
 
 ![The speedometer dial with the NOS and fuel bars](docs/speedometer-dial.png)
+
+## New in this version
+
+- Built on GIMZZY larp 4.0.4 (its source, `GimzzyLarpV4.0.4-Src.zip`), merged with the mods above.
+- First person: the phone-call focus fix. The game pulled its depth of field to about 12 cm with the phone at the face in first person, which blurred the world; it is now kept in focus.
+- First person: View works in a place where the game forces a view (the apartment).
+- GIMZZY 4.0.4's own first-person view (the `first_person` option, F6) is switched off while ours is on.
+- Upscaler `native` now really renders at the output size.
 
 Each mod has a flag, an environment variable of the process that starts `larp.exe`. All the mods are on by default; set the flag to turn one off.
 
@@ -33,7 +41,7 @@ The replacement shaders (`shaders/replace`) are compiled during the build with d
 
 The result is `target/x86_64-pc-windows-msvc/release/larp.exe`. Run it as described under Running on Linux below. The first start builds every host pipeline (about 10 minutes, with a cache of tens of GB); later starts take seconds. Keep the cache directory (`LARP_CACHE_DIR`) between runs.
 
-Known issue: phone audio does not work.
+Known: in first person the camera is limited in pitch while on the phone.
 
 ## Running on Linux
 

@@ -34,7 +34,9 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 
-mod stats;
+mod destinations;
+mod prefetch;
+pub(crate) mod stats;
 mod store;
 
 use stats::{Phase, Served, Stamp};
@@ -133,8 +135,10 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     if path.is_null() {
         return E_INVALIDARG;
     }
-    // Goes through `files`, so paths on our virtual drives work too.
-    let handle = super::files::CreateFileW(
+    // Goes through `files`, so paths on our virtual drives work too; with its
+    // flags as given (the title's `LARP_FILES_BUFFERED` rewrite is not for
+    // this handle, which DirectStorage's workers read at random).
+    let handle = super::files::open_w_as_given(
         path,
         GENERIC_READ,
         FILE_SHARE_READ,
@@ -157,7 +161,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, id });
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, id, name: name.into() });
     put(out, file)
 }
 
@@ -274,6 +278,8 @@ struct File {
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
+    /// The path as the title gave it (the prefetch list's key).
+    name: Box<str>,
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -356,6 +362,7 @@ struct Lanes {
     next_seq: u64,
     /// Bytes of staging held by running requests, and the limit.
     staged: u64,
+    destinations: destinations::Destinations,
     staging: u64,
     /// A start waited for staging space since the last finish.
     starved: bool,
@@ -420,6 +427,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     next_seq: 0,
                     staged: 0,
                     staging: STAGING,
+                    destinations: Default::default(),
                     starved: false,
                     clock: [0; 3],
                     now: 0,
@@ -431,7 +439,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let workers = std::env::var("LARP_STORAGE_WORKERS").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0).map(|n| n.min(64)).inspect(|n| tracing::info!(workers = n, "dstorage: LARP_STORAGE_WORKERS sets the pool")).unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
@@ -441,8 +449,11 @@ fn scheduler() -> Option<&'static Scheduler> {
             })
             .count();
         tracing::debug!(workers = started, "dstorage: workers");
+        // `LARP_BULK_CORES`: the pool and the mask its workers take.
+        super::placement::bulk_pool("dstorage", started);
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
+        larp_gpu::stallstacks::lines_from(stall_lines); // `LARP_STALL_STACKS`
     });
     Some(scheduler)
 }
@@ -456,11 +467,11 @@ impl Scheduler {
 /// Keeps BCPack requests' decoded bytes in `dir` (a folder of the cache)
 /// across runs ([`store`]).
 pub fn use_cache(dir: std::path::PathBuf) {
+    prefetch::start(dir.clone());
     store::open(dir);
 }
 
 /// Requests waiting for a worker and running, over every queue.
-#[cfg(feature = "diagnostics")]
 fn depth_now() -> (usize, usize) {
     let Some(scheduler) = scheduler() else {
         return (0, 0);
@@ -472,8 +483,68 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
+/// When requests were last submitted and last finished
+/// (`larp_gpu::stallstacks` clock, ms; kept with `LARP_STALL_STACKS`).
+static LAST_SUBMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAST_FINISH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The stall report's lines (`LARP_STALL_STACKS`): every queue's requests
+/// not yet finished, if the scheduler's lock is free (it never waits).
+fn stall_lines(out: &mut dyn FnMut(String)) {
+    let Some(scheduler) = scheduler() else { return };
+    let now = larp_gpu::stallstacks::now_ms();
+    let ago = |at: &std::sync::atomic::AtomicU64| match at.load(Ordering::Relaxed) {
+        0 => "never".to_owned(),
+        at => format!("{} ms ago", now.saturating_sub(at)),
+    };
+    let lanes = match scheduler.lanes.try_lock() {
+        Ok(lanes) => lanes,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            out(format!(
+                "dstorage: the scheduler's lock is held; last submit {}, last finish {}",
+                ago(&LAST_SUBMIT),
+                ago(&LAST_FINISH)
+            ));
+            return;
+        }
+    };
+    let open: Vec<_> = lanes.lanes.iter().filter(|(_, l)| l.entries() > 0).collect();
+    out(format!(
+        "dstorage: {} queues, {} with requests open; staging {} of {} bytes held{}; last submit {}, last finish {}",
+        lanes.lanes.len(),
+        open.len(),
+        lanes.staged,
+        lanes.staging,
+        if lanes.starved { ", a start waits for staging" } else { "" },
+        ago(&LAST_SUBMIT),
+        ago(&LAST_FINISH)
+    ));
+    let age = |s: Option<Stamp>| match s.and_then(Stamp::ms_ago) {
+        Some(ms) => format!(" (oldest {ms} ms)"),
+        None => String::new(),
+    };
+    for (id, l) in open {
+        out(format!(
+            "dstorage:   queue {id} (class {}{}): not submitted {}, reads waiting for a worker {}{}, running {}, status entries pending {}{}, failures {}",
+            l.class,
+            if l.closed { ", closed" } else { "" },
+            l.unsubmitted.len(),
+            l.reads.len(),
+            age(l.reads.front().map(|r| r.2)),
+            l.running.len(),
+            l.statuses.len(),
+            age(l.statuses.front().map(|s| s.1.submitted)),
+            l.failures.len()
+        ));
+    }
+}
+
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    // Off the fast cores where `LARP_BULK_CORES` asks (`placement`); with
+    // `after_warm` at the first job after the warm.
+    super::placement::bulk_thread("dstorage");
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
@@ -481,6 +552,7 @@ fn work(scheduler: &'static Scheduler) {
             continue;
         };
         drop(lanes);
+        super::placement::bulk_thread("dstorage");
         stats::started(job.queued);
         let result = execute(&job.request, job.into.as_ref());
         // A read into a mip handle's transient buffer: its bytes are in
@@ -493,6 +565,7 @@ fn work(scheduler: &'static Scheduler) {
             larp_gpu::mips::landed(into, result.is_ok());
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+        larp_gpu::stallstacks::stamp(&LAST_FINISH); // `LARP_STALL_STACKS`
         lanes = scheduler.lock();
         lanes.finish(&job, result.map(drop));
         if std::mem::take(&mut lanes.starved) {
@@ -541,7 +614,9 @@ impl Lanes {
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
         self.staged -= job.staging;
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
-            lane.running.remove(&job.seq);
+            if let Some(dest) = lane.running.remove(&job.seq) {
+                self.destinations.remove(dest);
+            }
             if let Err(hr) = result {
                 lane.failures.insert(job.seq, hr);
             }
@@ -571,6 +646,7 @@ impl Lanes {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         let now = Stamp::now();
+        larp_gpu::stallstacks::stamp(&LAST_SUBMIT); // `LARP_STALL_STACKS`
         for command in std::mem::take(&mut lane.unsubmitted) {
             let seq = self.next_seq;
             self.next_seq += 1;
@@ -647,13 +723,24 @@ fn close_lane(id: u64) {
     let Some(scheduler) = scheduler() else {
         return;
     };
+    // larp #2231: dropped mip reads are told they failed, so their buffers are freed.
+    let mut dropped = Vec::new();
     let mut lanes = scheduler.lock();
-    let Some(lane) = lanes.lanes.get_mut(&id) else {
+    let Lanes { lanes: queues, destinations, .. } = &mut *lanes;
+    let Some(lane) = queues.get_mut(&id) else {
         return;
     };
     lane.closed = true;
-    lane.unsubmitted.clear();
-    lane.reads.clear();
+    for command in lane.unsubmitted.drain(..) {
+        if let Command::Read(r, into) = command {
+            destinations.remove(r.address_destination());
+            dropped.extend(into);
+        }
+    }
+    for (_, r, _, into) in lane.reads.drain(..) {
+        destinations.remove(r.address_destination());
+        dropped.extend(into);
+    }
     lane.statuses.clear(); // releases their arrays
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes = scheduler
@@ -663,6 +750,18 @@ fn close_lane(id: u64) {
     }
     lanes.lanes.remove(&id);
     scheduler.finished.notify_all();
+    drop(lanes);
+    for into in dropped {
+        larp_gpu::mips::landed(into, false);
+    }
+}
+
+/// A command that will never run: a mip read's buffer is released (larp
+/// #2231). Not to be called with the scheduler locked.
+fn drop_unrun(command: Command) {
+    if let Command::Read(_, Some(into)) = command {
+        larp_gpu::mips::landed(into, false);
+    }
 }
 
 /// A read request as the title builds it, 0x48 bytes.
@@ -704,14 +803,7 @@ pub fn destination_in_flight(at: usize, len: usize) -> bool {
     let Some(scheduler) = scheduler() else {
         return false;
     };
-    let end = at.saturating_add(len.max(1));
-    let meets = |d: Option<(usize, usize)>| d.is_some_and(|(a, n)| a < end && at < a.saturating_add(n.max(1)));
-    let lanes = scheduler.lock();
-    lanes.lanes.values().any(|l| {
-        l.unsubmitted.iter().any(|c| matches!(c, Command::Read(r, _) if meets(r.address_destination())))
-            || l.reads.iter().any(|r| meets(r.1.address_destination()))
-            || l.running.values().any(|&d| meets(d))
-    })
+    scheduler.lock().destinations.meets(at, len)
 }
 
 // Request options.
@@ -821,11 +913,14 @@ fn queue(this: QueueRef, command: Command) {
     // SAFETY: a queue we created and the title still holds.
     let id = unsafe { &*this }.state.id;
     let Some(scheduler) = scheduler() else {
+        drop_unrun(command);
         return;
     };
     let mut lanes = scheduler.lock();
     loop {
         let Some(lane) = lanes.lanes.get(&id).filter(|l| !l.closed) else {
+            drop(lanes);
+            drop_unrun(command);
             return; // closed: dropped (a status releases its array)
         };
         // One slot stays free, as the console's count of empty slots says.
@@ -844,9 +939,15 @@ fn queue(this: QueueRef, command: Command) {
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
     }
-    let Some(lane) = lanes.lanes.get_mut(&id) else {
+    let Lanes { lanes: queues, destinations, .. } = &mut *lanes;
+    let Some(lane) = queues.get_mut(&id) else {
+        drop(lanes);
+        drop_unrun(command);
         return;
     };
+    if let Command::Read(r, _) = &command {
+        destinations.add(r.address_destination());
+    }
     lane.unsubmitted.push(command);
 }
 
@@ -1098,7 +1199,55 @@ fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
 
 /// The tables larp ships with.
 fn load_bcpack_tables() -> Result<Tables, String> {
-    Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
+    let tables = Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))?;
+    bcpack_fix_report_start(&tables);
+    Ok(tables)
+}
+
+/// `LARP_BCPACK_FIX` (report or 1): the mode and the BC7 dictionary entries
+/// the two readings give differently, once; then every 20 s that decoded
+/// BC7 blocks, how many built their indices on a dictionary entry and on
+/// one of those that differ (blocks served from the decoded store are not
+/// decoded, so not counted). Off: nothing.
+fn bcpack_fix_report_start(tables: &Tables) {
+    let mode = bcpack::bc7_fix();
+    if mode == bcpack::Bc7Fix::Off {
+        return;
+    }
+    let name = if mode == bcpack::Bc7Fix::Live { "1" } else { "report" };
+    let (differ, all) = tables.bc7_entries_differing();
+    tracing::info!(
+        "BCPack BC7 fix (LARP_BCPACK_FIX={name}): dictionary indices read {}; {differ} of {all} BC7 dictionary entries \
+         read differently by the two readings; a line every 20 s that decoded BC7 blocks",
+        if mode == bcpack::Bc7Fix::Live { "the console's way (32 words)" } else { "as before (31 words, one pixel early)" },
+    );
+    let spawned = std::thread::Builder::new().name("larp-bcpack-report".into()).spawn(move || {
+        let mut total = [0u64; 3];
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(20));
+            let n = bcpack::bc7_fix_counts();
+            if n[0] == 0 {
+                continue;
+            }
+            for (t, v) in total.iter_mut().zip(n) {
+                *t += v;
+            }
+            tracing::info!(
+                "BCPack BC7 fix (LARP_BCPACK_FIX={name}): last 20 s BC7 blocks decoded {}, indices on a dictionary entry {}, \
+                 on one the readings differ in {} ({}); since start {} / {} / {}",
+                n[0],
+                n[1],
+                n[2],
+                if mode == bcpack::Bc7Fix::Live { "decoded the console's way" } else { "would change with =1" },
+                total[0],
+                total[1],
+                total[2],
+            );
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "BCPack BC7 fix: the report thread was not started");
+    }
 }
 
 /// A compressed request's source: borrowed from memory, or read from the
@@ -1129,11 +1278,10 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         return Ok(());
     }
     // SAFETY: a file object we created; the title keeps it open.
-    let file = &unsafe { &*request.source.cast::<Instance<File>>() }
-        .state
-        .file;
+    let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    let file = &state.file;
     let mut done = 0;
-    loop {
+    let result = loop {
         if done == out.len() {
             break Ok(());
         }
@@ -1142,7 +1290,11 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
             Ok(n) => done += n,
             Err(error) => break Err(from_win32(&error)),
         }
+    };
+    if result.is_ok() && prefetch::active() {
+        prefetch::on_read(&state.name, request.offset, out.len() as u64);
     }
+    result
 }
 
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how

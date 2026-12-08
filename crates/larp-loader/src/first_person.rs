@@ -35,6 +35,9 @@
 //!   into first person its own way (or does not, for its own reasons, and
 //!   steps as before); in first person its cycle does not step.
 //!
+//! With a view forced (`+0xd0`, the apartment) the title's View steps nothing:
+//! View then asks for the toggle at once, in and out of first person.
+//!
 //! So: 0, 1, 2, first person, then (the fourth distance where the title
 //! allows it,) 0. Nothing of the context is written by us; the title's
 //! conditions and bookkeeping are all its own.
@@ -165,12 +168,16 @@ struct Seen {
 
 /// What a View press asks of the toggle; `next`, the title's next distance
 /// from `seen.distance`, only asked in the normal state at a distance.
+/// With a view forced (`+0xd0`, seen 1 in the apartment, where View steps
+/// nothing: 2026-12-08 log) there is no cycle to end, so View goes straight
+/// to the title's toggle, which does not look at `+0xd0`.
 fn step(seen: Seen, next: impl FnOnce() -> i32) -> Option<Step> {
-    if seen.phone || seen.forced {
+    if seen.phone {
         return None;
     }
     match seen.state {
         FIRST_PERSON => Some(Step::Leave),
+        NORMAL if seen.forced => Some(Step::Enter),
         NORMAL if !seen.fourth && (0..PAST_THREE).contains(&seen.distance) && next() >= PAST_THREE => Some(Step::Enter),
         _ => None,
     }
@@ -229,7 +236,7 @@ unsafe extern "system" fn toggle_pressed(count: u32, events: *const usize, actio
         let next: Next = unsafe { std::mem::transmute::<usize, Next>(TITLE_NEXT.load(Relaxed)) };
         unsafe { next(context, from) }
     };
-    let (yes, asked) = answer(action, pressed, seen, next);
+    let (yes, asked) = answer(action, &pressed, seen, next);
     if let Some((seen, step)) = asked {
         // SAFETY: no arguments; the calling thread's id.
         let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
@@ -255,6 +262,14 @@ pub unsafe fn apply_asked(base: usize, size: usize) -> Option<Hooked> {
         Hooked::Done => {
             tracing::info!(site = %site, "first person (LARP_FIRST_PERSON): View's fourth step, by the title's own toggle");
             println!("first person: the title's toggle answers View after the farthest camera");
+            // The same build: the phone call's blur (`phone_focus`).
+            match crate::phone_focus::start(base, size) {
+                Ok(()) => println!("first person: the call keeps the world in focus"),
+                Err(why) => {
+                    tracing::warn!(why, "first person: the phone focus watch did not start");
+                    println!("first person: the call's focus not changed ({why})");
+                }
+            }
         }
         Hooked::Differs => {
             tracing::warn!(site = %site, "first person (LARP_FIRST_PERSON): not patched, the title's bytes are not the ones expected (another build?)");
@@ -408,10 +423,17 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_asked_with_the_phone_up_or_a_view_forced() {
+    fn nothing_is_asked_with_the_phone_up() {
         for state in [NORMAL, FIRST_PERSON] {
             assert_eq!(step(Seen { phone: true, ..seen(state, 2) }, || 3), None);
-            assert_eq!(step(Seen { forced: true, ..seen(state, 2) }, || 3), None);
         }
+    }
+
+    #[test]
+    fn a_forced_view_has_no_cycle_so_view_toggles_first_person() {
+        let forced = |state| Seen { forced: true, ..seen(state, 2) };
+        assert_eq!(step(forced(NORMAL), || panic!("not asked")), Some(Step::Enter));
+        assert_eq!(step(forced(FIRST_PERSON), || panic!("not asked")), Some(Step::Leave));
+        assert_eq!(step(Seen { phone: true, ..forced(NORMAL) }, || 3), None);
     }
 }

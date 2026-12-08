@@ -1,3 +1,4 @@
+// GIMZZY - modified build, 2026-12-05. SPDX-License-Identifier: GPL-3.0-or-later
 //! The title's life cycle. A console title is never told it is closing:
 //! quitting it or launching a new game first suspends it (its suspend
 //! routines run, and it has a second to save) and then ends the process.
@@ -81,7 +82,23 @@ pub extern "system" fn CreateWindowExW(
         )
     };
     hook(hwnd);
+    save_on_console_close();
     hwnd
+}
+
+/// larpcity/larp#2514: closing the console window ends the process without [`end_with`], so the
+/// compiled pipelines are saved from the console's handler first.
+fn save_on_console_close() {
+    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+    unsafe extern "system" fn handler(_event: u32) -> i32 {
+        larp_gpu::pipeline::save_pipeline_cache_within(std::time::Duration::from_millis(500));
+        0 // not handled: the default ends the process
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    // SAFETY: a handler that lives as long as the process.
+    ONCE.call_once(|| unsafe {
+        SetConsoleCtrlHandler(Some(handler), 1);
+    });
 }
 
 /// See [`CreateWindowExW`].
@@ -189,11 +206,9 @@ extern "system" fn window_proc(
     if larp_gpu::alt_enter(hwnd, message, wparam, lparam) {
         return 0;
     }
-    // No pointer over the picture while the mouse turns the camera.
-    if message == wm::WM_SETCURSOR && super::mouselook::captured() {
-        // SAFETY: no cursor, on the window's own thread.
-        unsafe { wm::SetCursor(std::ptr::null_mut()) };
-        return 1;
+    // Mouse and keyboard (`gameinput::mnk`): buttons, the wheel, the cursor.
+    if let Some(handled) = larp_gpu::window_input(hwnd, message, wparam, lparam) {
+        return handled;
     }
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe {
@@ -299,11 +314,26 @@ pub fn wait_for_previous() {
     }
 }
 
+/// GIMZZY: F10 > Misc > Restart now. The launcher (`bin\launch.ps1`) starts the game again
+/// when it ends with this code.
+pub(crate) const RESTART_CODE: u32 = 199;
+
+pub(crate) fn restart() {
+    end_with(RESTART_CODE);
+}
+
 fn end() {
+    end_with(0);
+}
+
+fn end_with(code: u32) {
+    crate::modules::gameinput::release_dualsense();
+    // The end-of-run summary lines (TerminateProcess runs no exit functions).
+    let _ = std::panic::catch_unwind(crate::hookguard::exit_summary);
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
     // SAFETY: ends this process, as the console ends a suspended title.
-    unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+    unsafe { TerminateProcess(GetCurrentProcess(), code) };
 }
 
 pub(crate) fn module() -> HleModule {

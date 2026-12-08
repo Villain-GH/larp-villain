@@ -190,7 +190,26 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
 /// `translate`, before any program is translated; each stops on the error,
 /// which names the folders looked for.
 pub fn open() -> Result<(), String> {
-    FOLDER.get_or_init(|| folder().and_then(|dir| read(&dir))).as_ref().map(|_| ()).map_err(Clone::clone)
+    FOLDER
+        .get_or_init(|| {
+            if switched_off() {
+                tracing::info!(
+                    "shader replacements: off (LARP_SHADER_REPLACE=0), every shader is the translation's"
+                );
+                return Ok(HashMap::new());
+            }
+            folder().and_then(|dir| read(&dir))
+        })
+        .as_ref()
+        .map(|_| ())
+        .map_err(Clone::clone)
+}
+
+/// `LARP_SHADER_REPLACE=0` (or `off`): no replacement is read and every
+/// shader is the translation's, to tell a fault that goes with a
+/// replacement from one that does not without moving the folder.
+fn switched_off() -> bool {
+    std::env::var("LARP_SHADER_REPLACE").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "none"))
 }
 
 /// The usable files, read by [`open`] at the start.
@@ -198,7 +217,8 @@ fn files() -> &'static HashMap<(String, &'static str), File> {
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
 }
 
-/// The replacements' folder: `LARP_SHADER_REPLACE` when set, else the
+/// The replacements' folder: `LARP_SHADER_REPLACE` when set (and not
+/// [`switched_off`]), else the
 /// first that exists of `<executable's folder>\shader-replace` and
 /// `<executable's folder>\..\..\shader-replace`.
 fn folder() -> Result<PathBuf, String> {
@@ -830,4 +850,27 @@ pub(crate) fn report() {
          from the layout), files refused (when the folder was read or at the program's first use), files for \
          programs that do not translate"
     );
+}
+
+// Ported by hand from gamingwithhomie/larp#521 (its third commit adds this to a `mod tests`
+// this tree does not have).
+#[cfg(test)]
+mod replacement_guards {
+    #[test]
+    fn wave_reduction_guards_and_single_thread_tile_writes_stay_intact() {
+        let s_07c9 = include_str!("../../../shaders/replace/07c93bfb77fecebb.compute.hlsl");
+        assert!(s_07c9.contains("[WaveSize(32)]"));
+        assert!(s_07c9.contains("_13674.x | _13674.y"));
+        assert!(s_07c9.contains("if (_single_wave)"));
+        assert!(s_07c9.contains("_gs_tile_ballot[1u] = 0u;"));
+        assert!(s_07c9.contains("if (_single_wave_r)"));
+        assert!(s_07c9.contains("if (0u == _150)"));
+
+        let s_002e = include_str!("../../../shaders/replace/002e93a6cc2aa355.compute.hlsl");
+        assert!(s_002e.contains("if (0u == gl_LocalInvocationIndex)"));
+
+        let s_1f1f = include_str!("../../../shaders/replace/1f1fbd86759b3da2.compute.hlsl");
+        assert!(s_1f1f.contains("tree_sum()"));
+        assert!(s_1f1f.contains("sqrt(max(far2, 0.0f))"));
+    }
 }

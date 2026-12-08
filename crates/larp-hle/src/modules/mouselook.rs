@@ -1,15 +1,15 @@
 // Ported from Darner (GPL-3.0); GIMZZY - modified build, 2026-12-05
-//! Mouse and keyboard play (on unless `LARP_KEYBOARD=0`): 1:1 mouse camera aiming and
+//! Mouse and keyboard play (`LARP_KEYBOARD=1`): 1:1 mouse camera aiming and
 //! mouse buttons on top of the keyboard's stand-in gamepad.
 //!
 //! The camera part is Darner's native mouse hook (`mousehook.rs`), reduced to
 //! the look hook: on return from the title's look input function the mouse's
 //! movement is added to the camera's heading and pitch. Movement comes from
 //! raw input on a thread of ours. While captured the pointer is held in the
-//! middle of the title's window. F2 releases and takes it again; the F10 menu
+//! middle of the title's window. F6 releases and takes it again; the F10 menu
 //! and losing focus release it.
 //!
-//! While the weapon wheel is held (Tab, left shoulder) the mouse points the
+//! While the weapon wheel is held (Q, left shoulder) the mouse points the
 //! right stick instead of turning the camera.
 
 use std::cell::RefCell;
@@ -44,8 +44,7 @@ static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 static WHEEL_HELD: AtomicBool = AtomicBool::new(false);
 static WHEEL: Mutex<(f32, f32)> = Mutex::new((0.0, 0.0));
 
-static ENABLED: LazyLock<bool> =
-    LazyLock::new(|| std::env::var_os("LARP_KEYBOARD").is_none_or(|v| !matches!(v.to_str().map(str::trim), Some("0" | "off" | "false" | "no"))));
+static ENABLED: LazyLock<bool> = LazyLock::new(|| std::env::var_os("LARP_KEYBOARD").is_some_and(|v| v == "1"));
 static SENS: LazyLock<f32> = LazyLock::new(|| {
     std::env::var("LARP_MOUSE_SENS")
         .ok()
@@ -191,7 +190,7 @@ pub unsafe fn install(base: usize) {
         tracing::warn!(%error, "mouse look not installed: the title's code differs");
         return;
     }
-    println!("mouse          look hook placed (F2 releases the pointer)");
+    println!("mouse          look hook placed (F6 releases the pointer)");
     std::thread::spawn(mouse_thread);
 }
 
@@ -290,7 +289,7 @@ fn mouse_thread() {
                 wm::DispatchMessageW(&message);
             }
         }
-        let pressed = down(0x71);
+        let pressed = down(0x75);
         if pressed && !f6 && our_window().is_some() {
             released = !released;
         }

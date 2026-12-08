@@ -268,9 +268,15 @@ pub(crate) fn removal_note() -> String {
     text
 }
 
+/// At the end of a root's bytes: this pipeline gets no blob on disk (`super::samplers`).
+pub(crate) const NO_BLOB: &[u8] = b" larp: no disk blob";
+
 /// A pipeline's name on disk: the hash of what its host
 /// description holds.
 pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> String {
+    if root.ends_with(NO_BLOB) {
+        return String::new();
+    }
     let mut h = blake3::Hasher::new();
     for part in [kind.as_bytes(), root].into_iter().chain(code.iter().copied()).chain([state.as_bytes()]) {
         h.update(&(part.len() as u64).to_le_bytes());
@@ -318,6 +324,69 @@ pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, 
     (made, passed)
 }
 
+thread_local! {
+    /// The bytes of the blob of the last pipeline [`pipeline`] created on
+    /// this thread (loaded with, or got after making), for
+    /// `LARP_KEEP_DRAWN`'s counts (`super::make::keep`).
+    static BLOB_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// [`BLOB_BYTES`], set to 0.
+pub(crate) fn take_blob_bytes() -> u64 {
+    BLOB_BYTES.replace(0)
+}
+
+/// What [`pipeline`] did on this thread since the last [`take_parts`]
+/// (`LARP_FIRST_DRAW`, `super::make::first`): what it found on disk for the
+/// last creation, and the times summed over its creations, in µs.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Parts {
+    /// "blob", "no blob", "damaged", "refused" ("" if not called).
+    pub(crate) found: &'static str,
+    /// The host's code for a refused blob.
+    pub(crate) refused: i32,
+    /// The host gave no blob after a compile.
+    pub(crate) empty_blob: bool,
+    pub(crate) read_us: u64,
+    pub(crate) load_us: u64,
+    pub(crate) compile_us: u64,
+    pub(crate) get_blob_us: u64,
+    /// The blob's bytes (loaded with, or got after the compile).
+    pub(crate) bytes: u64,
+    /// Calls of [`pipeline`].
+    pub(crate) calls: u32,
+}
+
+thread_local! {
+    static PARTS: std::cell::Cell<Parts> = const { std::cell::Cell::new(Parts {
+        found: "",
+        refused: 0,
+        empty_blob: false,
+        read_us: 0,
+        load_us: 0,
+        compile_us: 0,
+        get_blob_us: 0,
+        bytes: 0,
+        calls: 0,
+    }) };
+}
+
+/// [`PARTS`], set back to nothing.
+pub(crate) fn take_parts() -> Parts {
+    PARTS.take()
+}
+
+fn part(f: impl FnOnce(&mut Parts)) {
+    let mut parts = PARTS.get();
+    f(&mut parts);
+    PARTS.set(parts);
+}
+
+/// Pipeline creations running now, on all threads ([`CALLS`]).
+pub(crate) fn calls_running() -> usize {
+    CALLS.lock().unwrap_or_else(|e| e.into_inner()).len()
+}
+
 /// Whether [`pipeline`] passed over the creation it was last asked for on
 /// this thread ([`unless_on_disk`]): not a failure, and not to be tried
 /// another way.
@@ -331,7 +400,16 @@ fn on_disk(name: &str) -> bool {
     if QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains_key(name)) {
         return true;
     }
-    entries().is_some_and(|dir| std::fs::metadata(path_of(&dir, name)).is_ok_and(|m| m.len() > HEADER as u64))
+    entries().is_some_and(|dir| {
+        std::fs::metadata(path_of(&dir, name)).is_ok_and(|m| {
+            let whole = m.len() > HEADER as u64;
+            // Its size for `LARP_FIRST_DRAW`'s sibling MB (`super::make::first::warm_blob`).
+            if whole && super::make::first::on() {
+                BLOB_BYTES.set(m.len() - HEADER as u64);
+            }
+            whole
+        })
+    })
 }
 
 /// What [`read`] found for a pipeline.
@@ -458,6 +536,10 @@ pub(crate) fn pipeline(
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    // No name: neither read nor written (see [`NO_BLOB`]).
+    if name.is_empty() {
+        return create(None);
+    }
     if WARMING.get().0 && kind != "compute" && on_disk(name) {
         WARMING.set((true, true));
         PASSED_OVER.fetch_add(1, Relaxed);
@@ -465,17 +547,31 @@ pub(crate) fn pipeline(
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
-    let (found, replace) = match read(name) {
+    let read_found = read(name);
+    let read_us = began.elapsed().as_micros() as u64;
+    part(|p| {
+        p.calls += 1;
+        p.read_us += read_us;
+    });
+    let (found, replace) = match read_found {
         Found::Blob(blob) => {
             let created = Instant::now();
             let made = {
                 let _call = call("load", name);
                 create(Some(&blob))
             };
+            let load_us = created.elapsed().as_micros() as u64;
+            part(|p| {
+                p.load_us += load_us;
+                p.found = if made.is_ok() { "blob" } else { "refused" };
+                p.refused = made.as_ref().err().map_or(0, |e| e.code().0);
+                p.bytes = blob.len() as u64;
+            });
             match made {
                 Ok(pso) => {
                     COUNTS.with_blob[kind].add(created.elapsed());
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
+                    BLOB_BYTES.set(blob.len() as u64);
                     LOADED.fetch_add(1, Relaxed);
                     crate::host::trail(|| {
                         format!(
@@ -507,17 +603,22 @@ pub(crate) fn pipeline(
         }
         Found::Absent => {
             COUNTS.absent.fetch_add(1, Relaxed);
+            part(|p| (p.found, p.bytes) = ("no blob", 0));
             ("no blob".to_owned(), false)
         }
         Found::Damaged => {
             COUNTS.damaged.fetch_add(1, Relaxed);
+            part(|p| (p.found, p.bytes) = ("damaged", 0));
             ("its blob damaged".to_owned(), true)
         }
     };
     let created = Instant::now();
     let pso = {
         let _call = call("make", name);
-        create(None)?
+        let made = create(None);
+        let compile_us = created.elapsed().as_micros() as u64;
+        part(|p| p.compile_us += compile_us);
+        made?
     };
     COUNTS.without[kind].add(created.elapsed());
     MADE.fetch_add(1, Relaxed);
@@ -541,8 +642,17 @@ pub(crate) fn pipeline(
     });
     drop(getting);
     COUNTS.get_blob.add(asked.elapsed());
+    let get_blob_us = asked.elapsed().as_micros() as u64;
+    part(|p| {
+        p.get_blob_us += get_blob_us;
+        p.bytes = blob.as_ref().map_or(0, |b| b.len() as u64);
+        p.empty_blob = p.bytes == 0;
+    });
     match blob {
-        Ok(blob) if !blob.is_empty() => queue(name, blob, replace),
+        Ok(blob) if !blob.is_empty() => {
+            BLOB_BYTES.set(blob.len() as u64);
+            queue(name, blob, replace)
+        }
         Ok(_) => {
             COUNTS.blob_failed.fetch_add(1, Relaxed);
         }
@@ -564,8 +674,18 @@ enum Job {
     Created,
 }
 
+/// GIMZZY: the most blob bytes waiting for the writer (from DelusionFix); past it a blob is not kept
+/// on disk this run (its pipeline is made again next run) instead of staying in RAM.
+const MOST_QUEUED_BYTES: u64 = 128 << 20;
+static QUEUED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Hands `blob` to the writer.
 fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
+    let bytes = blob.len() as u64;
+    if QUEUED_BYTES.fetch_add(bytes, Relaxed) + bytes > MOST_QUEUED_BYTES {
+        QUEUED_BYTES.fetch_sub(bytes, Relaxed);
+        return;
+    }
     QUEUED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -573,6 +693,7 @@ fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
         .insert(name.to_owned(), blob.clone());
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
     if !send(Job::Entry { name: name.to_owned(), blob, replace }) {
+        QUEUED_BYTES.fetch_sub(bytes, Relaxed);
         forget(name);
     }
 }
@@ -591,16 +712,27 @@ fn send(job: Job) -> bool {
     let writer = WRITER.get_or_init(|| {
         let (sender, jobs) = channel::<Job>();
         let spawned = std::thread::Builder::new().name("larp-pipeline-blobs".into()).spawn(move || {
-            // GIMZZY: at normal priority, so that less finished work is still queued
-            // when the game is closed.
+            // Below the title's threads and ours that it waits for.
+            // SAFETY: a plain call on our own thread.
+            unsafe {
+                use windows::Win32::System::Threading::*;
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
+            // Off the fast cores where `LARP_BULK_CORES` asks
+            // (`super::make::bulk`); with `after_warm` at its first job after.
+            super::make::bulk::pool("pipeline blob writer", 1);
+            super::make::bulk::thread("pipeline blob writer");
             for job in jobs {
+                super::make::bulk::thread("pipeline blob writer");
                 match job {
                     Job::Entry { name, blob, replace } => {
                         write(&name, &blob, replace);
+                        QUEUED_BYTES.fetch_sub(blob.len() as u64, Relaxed);
                         forget(&name);
                     }
                     Job::Created => {
                         save_created();
+                        super::make::keep::save();
                         say("a save of the list");
                     }
                 }
@@ -662,12 +794,14 @@ fn write(name: &str, blob: &[u8], replace: bool) {
 pub(crate) fn save_soon() {
     static LAST: AtomicU64 = AtomicU64::new(0);
     static WRITTEN: AtomicU64 = AtomicU64::new(0);
+    // `LARP_FIRST_DRAW`'s frame time sample and 20 s line.
+    super::make::first::tick();
     let now = crate::host::now_ms();
     if now < LAST.load(Relaxed) + 20_000 {
         return;
     }
     let written = COUNTS.written.load(Relaxed);
-    if !super::created::waiting() && WRITTEN.load(Relaxed) == written {
+    if !super::created::waiting() && WRITTEN.load(Relaxed) == written && !super::make::keep::unsaved() {
         return;
     }
     LAST.store(now, Relaxed);
@@ -677,12 +811,14 @@ pub(crate) fn save_soon() {
 
 /// At the end (`end_title`): waits up to 2 s for the
 /// writer's queue to be written, then says the counts.
-pub(crate) fn end() {
+pub(crate) fn end(drain: Duration) {
     let began = Instant::now();
-    while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(2) {
+    while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < drain {
         std::thread::sleep(Duration::from_millis(10));
     }
+    super::make::keep::save();
     say("the end");
+    super::make::first::say("the end");
 }
 
 /// The counts' line, said `at` a save of the list, the end, or the
@@ -729,6 +865,7 @@ fn say(at: &str) {
          thread and their MB, its queue now and at most, and the times: writes, GetCachedBlob, reads, creation \
          with a blob and without by kind, and the MB of the blobs created with by kind"
     );
+    super::make::keep::say(at);
 }
 
 /// The diagnostics report's line (`copystat`).

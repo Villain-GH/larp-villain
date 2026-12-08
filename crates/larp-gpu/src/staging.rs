@@ -56,11 +56,17 @@ struct Arena {
     /// The highest submission that took a piece of it: it is used again
     /// once that one has finished and nothing waits in it.
     sent_in: u64,
+    /// When a trim first found it unused (ms); none once cut from again.
+    idle_since: Option<u64>,
 }
+
+/// GIMZZY: a spare arena is let go after this long unused (from DelusionFix).
+const IDLE_MS: u64 = 5_000;
 
 /// A user's arenas.
 pub(crate) struct Staging {
-    arenas: Vec<Arena>,
+    // An emptied place stays: queued pieces name arenas by index.
+    arenas: Vec<Option<Arena>>,
     /// The arena pieces are cut from now.
     current: Option<usize>,
     /// The name its arenas are given on the host.
@@ -92,18 +98,18 @@ impl Staging {
             return Err(want(true));
         }
         let piece = len.max(1).next_multiple_of(16);
-        if self.current.is_none_or(|i| self.arenas[i].used + piece > ARENA) {
+        if self.current.is_none_or(|i| self.arena(i).used + piece > ARENA) {
             let finished = crate::host::finished();
             let current = self.current;
             let free = self
                 .arenas
                 .iter()
                 .enumerate()
-                .position(|(i, a)| Some(i) != current && a.waiting == 0 && a.sent_in <= finished);
+                .position(|(i, a)| Some(i) != current && a.as_ref().is_some_and(|a| a.waiting == 0 && a.sent_in <= finished));
             let Some(i) = free else {
                 return Err(want(false));
             };
-            self.arenas[i].used = 0;
+            self.arena_mut(i).used = 0;
             self.current = Some(i);
         }
         Ok(self.cut_current(piece))
@@ -127,10 +133,20 @@ impl Staging {
         if len > ARENA_PIECE_MOST {
             return Err(made);
         }
-        self.arenas.push(Arena { buffer: made.buffer, data: made.data, used: 0, waiting: 0, sent_in: 0 });
+        let arena = Some(Arena { buffer: made.buffer, data: made.data, used: 0, waiting: 0, sent_in: 0, idle_since: None });
+        let at = match self.arenas.iter().position(Option::is_none) {
+            Some(empty) => {
+                self.arenas[empty] = arena;
+                empty
+            }
+            None => {
+                self.arenas.push(arena);
+                self.arenas.len() - 1
+            }
+        };
         let piece = len.max(1).next_multiple_of(16);
-        if self.current.is_none_or(|i| self.arenas[i].used + piece > ARENA) {
-            self.current = Some(self.arenas.len() - 1);
+        if self.current.is_none_or(|i| self.arena(i).used + piece > ARENA) {
+            self.current = Some(at);
         }
         Ok(self.cut_current(piece))
     }
@@ -153,7 +169,8 @@ impl Staging {
     /// room for it.
     fn cut_current(&mut self, piece: u64) -> Piece {
         let i = self.current.expect("an arena with room is current");
-        let a = &mut self.arenas[i];
+        let a = self.arena_mut(i);
+        a.idle_since = None;
         let at = a.used;
         a.used += piece;
         a.waiting += 1;
@@ -166,10 +183,35 @@ impl Staging {
     /// finished. Nothing for a buffer of its own.
     pub(crate) fn taken(&mut self, arena: Option<usize>, number: u64) {
         if let Some(i) = arena {
-            let a = &mut self.arenas[i];
+            let a = self.arena_mut(i);
             a.waiting = a.waiting.saturating_sub(1);
             a.sent_in = a.sent_in.max(number);
         }
+    }
+
+    /// The arena at `i`, which a piece or `current` names: never a trimmed one.
+    fn arena(&self, i: usize) -> &Arena {
+        self.arenas[i].as_ref().expect("a named arena is kept")
+    }
+
+    fn arena_mut(&mut self, i: usize) -> &mut Arena {
+        self.arenas[i].as_mut().expect("a named arena is kept")
+    }
+
+    /// Takes the spare arenas no upload has used for [`IDLE_MS`]: never the current one, nor one a
+    /// piece waits in or a submission not finished reads. The caller drops them outside its lock.
+    pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<ID3D12Resource> {
+        let mut released = Vec::new();
+        for (i, slot) in self.arenas.iter_mut().enumerate() {
+            let expired = Some(i) != self.current
+                && slot.as_mut().is_some_and(|a| {
+                    a.waiting == 0 && a.sent_in <= finished && now.saturating_sub(*a.idle_since.get_or_insert(now)) >= IDLE_MS
+                });
+            if expired {
+                released.extend(slot.take().map(|a| a.buffer));
+            }
+        }
+        released
     }
 }
 

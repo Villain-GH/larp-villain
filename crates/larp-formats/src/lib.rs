@@ -1,3 +1,4 @@
+// GIMZZY - modified build, 2026-12-05. SPDX-License-Identifier: GPL-3.0-or-later
 //! Platform-level data formats, shared by every Xbox Series title.
 //!
 //! Each module is pure (bytes in, bytes out, no I/O): [`texture`] (the

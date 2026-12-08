@@ -236,8 +236,49 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
     }
 }
 
-/// Whether frame `n` is saved.
+/// The frame a photo is to be taken of ([`photo`]), `u64::MAX` for none.
+static PHOTO_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+/// The folder photos go to ([`photo`]).
+static PHOTO_FOLDER: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+/// Presents a photo waits past its frame for a picture it can save,
+/// before it is given up.
+const PHOTO_WAIT: u64 = 30;
+
+/// Takes a photo: the picture shown two presents from now (what the
+/// screen shows, larp's own panel left out) is saved whole as
+/// `<folder>/photo_<date>_<time>.png`, whether or not a capture folder is
+/// set. For the title's own photos, which larp cannot hand to the
+/// console's photo store.
+pub fn photo(folder: PathBuf) {
+    *PHOTO_FOLDER.lock().unwrap_or_else(|e| e.into_inner()) = Some(folder);
+    PHOTO_AT.store(crate::queue::presented() + 2, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether frame `n` is to be a photo ([`photo`]).
+fn photo_due(n: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let at = PHOTO_AT.load(Relaxed);
+    if at == u64::MAX || n < at {
+        return false;
+    }
+    if n - at > PHOTO_WAIT {
+        if PHOTO_AT.compare_exchange(at, u64::MAX, Relaxed, Relaxed).is_ok() {
+            tracing::warn!(
+                "photo: not taken, no picture could be read back in {PHOTO_WAIT} presents"
+            );
+        }
+        return false;
+    }
+    true
+}
+
+/// Whether frame `n` is saved: a photo ([`photo`]) or for the capture folder.
 pub(crate) fn wanted(n: u64) -> bool {
+    photo_due(n) || folder_wants(n)
+}
+
+/// Whether frame `n` is saved in the capture folder.
+fn folder_wants(n: u64) -> bool {
     // Before the world, with `LARP_CAPTURE_WORLD`: every 16th frame too
     // (small pictures of menus, loading screens and title cards).
     let before_world = world_on() && n.is_multiple_of(16) && WORLD.load(std::sync::atomic::Ordering::Relaxed) == u64::MAX;
@@ -283,25 +324,123 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
         }
     }
     let path = folder.join(format!("{name}.png"));
-    let write = move || {
-        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-        let mut header = Vec::new();
-        header.extend(w.to_be_bytes());
-        header.extend(h.to_be_bytes());
-        header.extend([8, 2, 0, 0, 0]); // 8-bit RGB
-        chunk(&mut png, b"IHDR", &header);
-        let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len())];
-        let (idat, rc) = zlib_rs::compress_slice(&mut compressed, &raw, zlib_rs::DeflateConfig::new(3));
-        debug_assert_eq!(rc, zlib_rs::ReturnCode::Ok);
-        chunk(&mut png, b"IDAT", idat);
-        chunk(&mut png, b"IEND", &[]);
-        match std::fs::write(&path, png) {
-            Ok(()) => tracing::trace!(path = %path.display(), "capture: picture saved"),
-            Err(e) => tracing::warn!(error = %e, path = %path.display(), "capture: picture not saved"),
-        }
+    let write = move || match std::fs::write(&path, png(w, h, &raw)) {
+        Ok(()) => tracing::trace!(path = %path.display(), "capture: picture saved"),
+        Err(e) => tracing::warn!(error = %e, path = %path.display(), "capture: picture not saved"),
     };
     if let Err(e) = std::thread::Builder::new().name("capture".into()).spawn(write) {
         tracing::warn!(error = %e, "capture: picture not saved; no thread for it");
+    }
+}
+
+/// An 8-bit RGB picture of `w` by `h` as a PNG file; `raw` is its rows,
+/// each led by its filter byte (0).
+fn png(w: u32, h: u32, raw: &[u8]) -> Vec<u8> {
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut header = Vec::new();
+    header.extend(w.to_be_bytes());
+    header.extend(h.to_be_bytes());
+    header.extend([8, 2, 0, 0, 0]); // 8-bit RGB
+    chunk(&mut png, b"IHDR", &header);
+    let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len())];
+    let (idat, rc) = zlib_rs::compress_slice(&mut compressed, raw, zlib_rs::DeflateConfig::new(3));
+    debug_assert_eq!(rc, zlib_rs::ReturnCode::Ok);
+    chunk(&mut png, b"IDAT", idat);
+    chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+/// How a texel of a picture read back holds its colour.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Texel {
+    Rgba8,
+    Bgra8,
+    /// `R10G10B10A2_UNORM`, red in the low bits.
+    Rgb10,
+}
+
+impl Texel {
+    fn of(format: DXGI_FORMAT) -> Option<Texel> {
+        match format {
+            DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => Some(Texel::Rgba8),
+            DXGI_FORMAT_B8G8R8A8_UNORM
+            | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+            | DXGI_FORMAT_B8G8R8X8_UNORM
+            | DXGI_FORMAT_B8G8R8X8_UNORM_SRGB => Some(Texel::Bgra8),
+            DXGI_FORMAT_R10G10B10A2_UNORM => Some(Texel::Rgb10),
+            _ => None,
+        }
+    }
+
+    /// The texel's red, green and blue, 8 bits each.
+    fn rgb(self, p: &[u8]) -> [u8; 3] {
+        match self {
+            Texel::Rgba8 => [p[0], p[1], p[2]],
+            Texel::Bgra8 => [p[2], p[1], p[0]],
+            Texel::Rgb10 => {
+                let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+                [v >> 2 & 0xff, v >> 12 & 0xff, v >> 22 & 0xff].map(|c| c as u8)
+            }
+        }
+    }
+}
+
+/// The rows of a picture (`pitch` bytes apart, 4 bytes a texel) as PNG
+/// rows of 8-bit RGB, whole.
+fn photo_rows(width: u32, height: u32, pitch: usize, texel: Texel, rows: &[u8]) -> Vec<u8> {
+    let (w, h) = (width as usize, height as usize);
+    let mut raw = Vec::with_capacity((w * 3 + 1) * h);
+    for y in 0..h {
+        raw.push(0);
+        let row = &rows[y * pitch..][..w * 4];
+        for p in row.chunks_exact(4) {
+            raw.extend(texel.rgb(p));
+        }
+    }
+    raw
+}
+
+/// The local time as `<date>_<time>_<milliseconds>`.
+fn photo_stamp() -> String {
+    let mut t = windows_sys::Win32::Foundation::SYSTEMTIME::default();
+    // SAFETY: a plain query into a structure of ours.
+    unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t) };
+    format!(
+        "{:04}{:02}{:02}_{:02}{:02}{:02}_{:03}",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds
+    )
+}
+
+/// Saves the photo [`photo`] asked for from rows read back: whole, in a
+/// thread of its own.
+fn save_photo(width: u32, height: u32, pitch: usize, format: DXGI_FORMAT, rows: &[u8]) {
+    let folder = PHOTO_FOLDER.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let Some(folder) = folder else { return };
+    let Some(texel) = Texel::of(format) else {
+        tracing::warn!(
+            format = format.0,
+            "photo: not saved, the picture is not in a colour format larp writes"
+        );
+        return;
+    };
+    if crate::hdr::hdr_active() {
+        tracing::warn!(
+            "photo: the screen is in HDR10; the photo's colours are the screen's PQ values, \
+             not tone mapped"
+        );
+    }
+    let raw = photo_rows(width, height, pitch, texel, rows);
+    let write = move || {
+        let path = folder.join(format!("photo_{}.png", photo_stamp()));
+        let written = std::fs::create_dir_all(&folder)
+            .and_then(|()| std::fs::write(&path, png(width, height, &raw)));
+        match written {
+            Ok(()) => tracing::info!(path = %path.display(), width, height, "photo: saved"),
+            Err(e) => tracing::warn!(error = %e, path = %path.display(), "photo: not saved"),
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("photo".into()).spawn(write) {
+        tracing::warn!(error = %e, "photo: not saved; no thread for it");
     }
 }
 
@@ -410,13 +549,35 @@ fn read_back_of(
     }
 }
 
-/// Saves a frame read back by [`read_back`] (8-bit color only).
+/// Saves a frame read back by [`read_back`] (8-bit color only; a photo,
+/// [`photo`], also 10-bit).
 pub(crate) fn save_read_back(
     frame: u64,
     buffer: &ID3D12Resource,
     footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) {
     let f = footprint.Footprint;
+    let photo = photo_due(frame)
+        && PHOTO_AT.swap(u64::MAX, std::sync::atomic::Ordering::Relaxed) != u64::MAX;
+    if photo {
+        let mut data = std::ptr::null_mut();
+        // SAFETY: the copy finished (every submission is waited for); the
+        // mapping spans the footprint's rows.
+        unsafe {
+            if buffer.Map(0, None, Some(&mut data)).is_err() {
+                tracing::warn!("photo: not saved, the picture read back could not be mapped");
+                return;
+            }
+            let len = f.RowPitch as usize * f.Height as usize;
+            let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
+            save_photo(f.Width, f.Height, f.RowPitch as usize, f.Format, rows);
+            buffer.Unmap(0, None);
+        }
+        // A frame the capture folder wants as well is saved there too.
+        if !folder_wants(frame) {
+            return;
+        }
+    }
     let bgra = match f.Format {
         DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => false,
         DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => true,
@@ -637,7 +798,8 @@ fn bytes_switch() -> &'static [BytesWanted] {
             ((target == "slot" || view(target)) && view(source)).then_some(follow)
         };
         let mut out = Vec::new();
-        for entry in text.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+        // `+` as well as `,`: the launcher's `SET` splits its pairs at commas.
+        for entry in text.split([',', '+']).map(str::trim).filter(|e| !e.is_empty()) {
             let mut parts = entry.split(':');
             let hash = parts.next().unwrap_or_default().to_ascii_lowercase();
             let mut follows = Vec::new();
@@ -942,10 +1104,17 @@ fn dump_bytes(frame: u64) {
     let _ = file.write_all(text.as_bytes());
 }
 
+/// `LARP_CELLS_F10=1`: the grid of [`probe_cells`] is of the draws whose first target is of format 10.
+#[cfg(feature = "diagnostics")]
+fn cells_f10() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_CELLS_F10").is_some_and(|v| v == "1"))
+}
+
 /// The grid [`probe_cells`] reads: cells across and down. Cell `i` is the
 /// pixel at ((2 (i mod 8) + 1) width / 16, (2 (i / 8) + 1) height / 12).
 #[cfg(feature = "diagnostics")]
-const CELLS: (u32, u32) = (8, 6);
+const CELLS: (u32, u32) = (16, 12);
 /// Pixels the readback buffer of [`probe_cells`] holds (512 bytes each).
 #[cfg(feature = "diagnostics")]
 const CELL_SLOTS: u64 = 1 << 20;
@@ -962,6 +1131,8 @@ struct Cells {
     draws: Vec<(u64, u64, usize, u64, u64)>,
     /// Draws not read for want of slots.
     full: u64,
+    /// Bytes a pixel of each grid read (by its first slot).
+    widths: std::collections::HashMap<u64, usize>,
 }
 
 #[cfg(feature = "diagnostics")]
@@ -974,13 +1145,17 @@ static CELL_READS: std::sync::Mutex<Option<Cells>> = std::sync::Mutex::new(None)
 /// changed ([`cells_of_draw`]): the draw that put something where nothing
 /// should be is then named in `frame-<n>-cells.txt`.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn probe_cells(list: &ID3D12GraphicsCommandList, texture: &ID3D12Resource) -> Option<u64> {
+pub(crate) fn probe_cells(list: &ID3D12GraphicsCommandList, texture: &ID3D12Resource, last: u32) -> Option<u64> {
     if !dumped(crate::queue::presented() + 1) {
         return None;
     }
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
-    if !matches!(d.Format.0, 27..=29 | 87 | 90 | 91)
+    // `LARP_CELLS_F10=1`: only targets of format 10 (R16G16B16A16_FLOAT, the scene's colour, 8 bytes a
+    // pixel) and 26 (R11G11B10_FLOAT, 4 bytes), with the bound unordered access views of dispatches
+    // (`last` 0x8) as well as the render targets of draws (0x4); else the 8-bit colour targets.
+    let format_ok = if cells_f10() { matches!(d.Format.0, 10 | 26) } else { matches!(d.Format.0, 27..=29 | 87 | 90 | 91) };
+    if !format_ok
         || d.SampleDesc.Count != 1
         || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
         || d.Width < 64
@@ -1019,7 +1194,7 @@ pub(crate) fn probe_cells(list: &ID3D12GraphicsCommandList, texture: &ID3D12Reso
                     .ok()?;
             }
             crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &heap, buffer.as_ref()?);
-            *cells = Some(Cells { buffer: buffer?, next: 0, draws: Vec::new(), full: 0 });
+            *cells = Some(Cells { buffer: buffer?, next: 0, draws: Vec::new(), full: 0, widths: Default::default() });
         }
         let cells = cells.as_mut()?;
         if cells.next + n > CELL_SLOTS {
@@ -1027,11 +1202,11 @@ pub(crate) fn probe_cells(list: &ID3D12GraphicsCommandList, texture: &ID3D12Reso
             return None;
         }
         cells.next += n;
+        cells.widths.insert(cells.next - n, if d.Format.0 == 10 { 8 } else { 4 });
         (cells.buffer.clone(), cells.next - n)
     };
-    const RENDER_TARGET: u32 = 0x4;
-    // The target is bound, so in the render target layout.
-    let [read, back] = crate::barriers::read_first(texture, RENDER_TARGET, false)?;
+    // The target is bound, so in the layout of `last`: render target 0x4, unordered access 0x8.
+    let [read, back] = crate::barriers::read_first(texture, last, false)?;
     // SAFETY: an open list; locations naming live resources.
     unsafe {
         crate::barriers::record_textures(list, &[read]);
@@ -1107,9 +1282,11 @@ fn dump_cells(frame: u64) {
             return;
         }
         let bytes = std::slice::from_raw_parts(data.cast::<u8>(), (SLOT * used) as usize);
-        let at = |slot: u64| {
+        let widths = &cells.widths;
+        let at = |slot: u64, grid: u64| {
             let o = (SLOT * slot) as usize;
-            u32::from_be_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]])
+            let n = widths.get(&grid).copied().unwrap_or(4);
+            bytes[o..o + n].iter().fold(0u64, |v, &b| v << 8 | u64::from(b))
         };
         let _ = writeln!(
             file,
@@ -1121,8 +1298,8 @@ fn dump_cells(frame: u64) {
         );
         for &(_, op, target, before, after) in &mine {
             let changed: Vec<String> = (0..u64::from(CELLS.0 * CELLS.1))
-                .filter(|&i| at(before + i) != at(after + i))
-                .map(|i| format!("{i}:{:08x}>{:08x}", at(before + i), at(after + i)))
+                .filter(|&i| at(before + i, before) != at(after + i, after))
+                .map(|i| format!("{i}:{:x}>{:x}", at(before + i, before), at(after + i, after)))
                 .collect();
             if !changed.is_empty() {
                 let _ = writeln!(file, "{op} {target:#x} {}", changed.join(" "));
@@ -1344,6 +1521,10 @@ fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option
             [0, 1, 2].map(|i| f32::from_bits(u32_at(b, i)))
         })),
         15..=16 => (8, Box::new(move |b| [f32::from_bits(u32_at(b, 0)), f32::from_bits(u32_at(b, 1)), 0.0])),
+        // R32G32 and R32G32B32A32 integers, shown as their values (the footprint of what was drawn is
+        // what is looked for).
+        17..=18 => (8, Box::new(move |b| [u32_at(b, 0) as f32, u32_at(b, 1) as f32, 0.0])),
+        3..=4 => (16, Box::new(move |b| [0, 1, 2].map(|i| u32_at(b, i) as f32))),
         35..=38 => (4, Box::new(move |b| [f32::from(u16_at(b, 0)), f32::from(u16_at(b, 1)), 0.0])),
         48..=52 => (2, Box::new(move |b| [f32::from(b[0]), f32::from(b[1]), 0.0])),
         // Single channels (and depth planes): shown as grey.
@@ -1605,4 +1786,44 @@ static LEVELS: std::sync::Mutex<std::collections::VecDeque<u8>> =
 pub(crate) fn recent_levels() -> Vec<u8> {
     let levels = LEVELS.lock().unwrap_or_else(|e| e.into_inner());
     levels.iter().copied().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Texel, photo_rows, png};
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    #[test]
+    fn texels_give_red_green_blue() {
+        assert_eq!(Texel::Rgba8.rgb(&[1, 2, 3, 4]), [1, 2, 3]);
+        assert_eq!(Texel::Bgra8.rgb(&[1, 2, 3, 4]), [3, 2, 1]);
+        // Red 1023, green 512, blue 4, alpha 3.
+        let v: u32 = 1023 | 512 << 10 | 4 << 20 | 3 << 30;
+        assert_eq!(Texel::Rgb10.rgb(&v.to_le_bytes()), [255, 128, 1]);
+    }
+
+    #[test]
+    fn formats_photos_take() {
+        assert_eq!(Texel::of(DXGI_FORMAT_R8G8B8A8_UNORM), Some(Texel::Rgba8));
+        assert_eq!(Texel::of(DXGI_FORMAT_B8G8R8X8_UNORM_SRGB), Some(Texel::Bgra8));
+        assert_eq!(Texel::of(DXGI_FORMAT_R10G10B10A2_UNORM), Some(Texel::Rgb10));
+        assert_eq!(Texel::of(DXGI_FORMAT_R16G16B16A16_FLOAT), None);
+    }
+
+    #[test]
+    fn photo_rows_are_whole_and_skip_the_padding() {
+        // 2 by 2, rows 12 bytes apart (4 bytes of padding each).
+        let rows = [1, 2, 3, 0, 4, 5, 6, 0, 9, 9, 9, 9, 7, 8, 9, 0, 10, 11, 12, 0, 9, 9, 9, 9];
+        let raw = photo_rows(2, 2, 12, Texel::Rgba8, &rows);
+        assert_eq!(raw, [0, 1, 2, 3, 4, 5, 6, 0, 7, 8, 9, 10, 11, 12]);
+    }
+
+    #[test]
+    fn png_has_its_header_and_size() {
+        let file = png(2, 1, &[0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(&file[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(&file[12..16], b"IHDR");
+        assert_eq!(file[16..24], [0, 0, 0, 2, 0, 0, 0, 1]);
+        assert_eq!(&file[file.len() - 8..file.len() - 4], b"IEND");
+    }
 }
