@@ -1,4 +1,4 @@
-![The playable character at the mirror](docs/mirror.jpg)
+![First person view](docs/first-person.jpg)
 
 # larp-villain
 
