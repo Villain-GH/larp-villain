@@ -102,7 +102,7 @@ mkdir -p "$STATE"/{cache,data,logs} "$VKD3D_SHADER_CACHE_PATH"
 
 # 5. Next to larp.exe: the DXVK dxgi.dll from Proton (the program needs Vulkan-backed DXGI), the patched vkd3d-proton, and a
 #    native d3dcompiler_47.dll if there is one (host ray tracing; not shipped, see the README).
-ov="mscoree,mshtml=;d3d12,d3d12core,dxgi=n"
+ov="mscoree,mshtml=;d3d12,d3d12core,dxgi=n;winmm=n,b"
 if [ -n "${PROTON_DIR:-}" ]; then
   for d in "$PROTON_DIR/lib/wine/dxvk/x86_64-windows" "$PROTON_DIR/lib64/wine/dxvk/x86_64-windows"; do
     [ -f "$d/dxgi.dll" ] && { cp -f "$d/dxgi.dll" "$BIN/dxgi.dll"; break; }

@@ -31,6 +31,10 @@ Speedometer options: `LARP_SPEEDOMETER_SCALE=1.3` (size multiplier), `LARP_SPEED
 
 Other flags: `LARP_VIEW_HEAP=uncapped` keeps the larger host view heap (the default is the portable 1,000,000 views, which the replacement shaders need on AMD); `LARP_UPSCALER` and `LARP_FRAME_GENERATOR` are the F10 options (the frame generator defaults to `off`).
 
+## Protagonist Swap
+
+`bin\winmm.dll` in the release zip is **Protagonist Swap** (Alpha 2.1) by **Sweet-Victory**, GPL-3.0-or-later ([source](https://github.com/Sweet-Victory/protagonist-swap-mod), built unmodified from commit `f7218a0`; details in `NOTICE-PROTAGONIST-SWAP.txt`). It lets Lucia or Jason play as another story character, with their look and optionally their own body and moves. It changes nothing until you pick someone in its menu (F5, or RB + D-pad Right on a pad). Delete `bin\winmm.dll` to leave it out. It is not part of this source tree, only of the release zip. `run-linux.sh` loads it under Wine when the file is there.
+
 ## Files the release does not carry (Windows)
 
 The DLSS, FSR and NVIDIA Streamline libraries (`bin\dlss`, `bin\fsr`, `bin\streamline`) are NVIDIA's and AMD's, under their own licences, and are not in the zip. Run `get-missing-files.cmd` from the unpacked release (it is in `windows/` here and at the top of the zip): it asks whether you play on an NVIDIA RTX card (DLSS, DLSS frame generation, Streamline: about 120 MB), on an AMD or other card (FSR: about 87 MB), or both, downloads those files into `bin\`, and checks every one against its SHA-256. It can be run again at any time; a file that is already there and right is kept. `get-missing-files.cmd -Only nvidia|amd|all` skips the question and `-From <GIMZZY package folder>` takes the files from a GIMZZY package you already have. The files come from the AvixWinner/larp-winner repository at a fixed commit, which holds GIMZZY's package files byte for byte; if it is ever gone, copy the three folders from a GIMZZY package by hand. Without them the game still starts; the DLSS and FSR options are just not available.
@@ -87,6 +91,7 @@ Taken from GIMZZY's larp build (GPL-3.0-or-later, see `NOTICE-GIMZZY.txt`, which
 - **First person** (View's fourth step, the apartment fix), the fix for blurry phone calls and the **speedometer**: this fork (Villain-GH).
 - **First-person driving camera**, and all its updates and fixes: **Stygia** ([fp-drivecam](https://github.com/reqlay/fp-drivecam)), reimplemented here with Stygia's permission.
 - **Manual 6 gearbox**, its clutch and the gear and RPM reading the speedometer shows: **jackonick** ([jackonick/Manual-6](https://github.com/jackonick/Manual-6)), GPL-3.0-or-later.
+- **Protagonist Swap** (`bin\winmm.dll` in the release): **Sweet-Victory** ([protagonist-swap-mod](https://github.com/Sweet-Victory/protagonist-swap-mod)), GPL-3.0-or-later.
 - The rest as below.
 
 ---

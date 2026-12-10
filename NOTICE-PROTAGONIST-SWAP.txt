@@ -1,0 +1,23 @@
+Protagonist Swap (bin\winmm.dll)
+================================
+
+bin\winmm.dll in this release is Protagonist Swap, Alpha 2.1, by Sweet-Victory, GPL-3.0-or-later.
+
+  Project : https://github.com/Sweet-Victory/protagonist-swap-mod
+  Source  : the commit f7218a0d47d9e5a5a8729266582ba1d604ee2065 of that repository, directory source/ (its
+            "Alpha 2.1: their own body, and Moves for Jason and Lucia"). That commit is the complete corresponding source of
+            bin\winmm.dll. Its licence is the GPL text in this release's LICENSE (the same text as its own).
+  Build   : unmodified, from that commit, with Rust 1.98.1 for x86_64-pc-windows-msvc (release profile); the
+            library it makes, protagonist_swap.dll, is named winmm.dll because the game's loader reads it by that name.
+            It passes the game's winmm calls on to Windows.
+
+What it does: lets Lucia or Jason play as another story character (their look, optionally their own body and moves).
+Nothing changes until you pick someone: F5 in the game (or RB + D-pad Right on an Xbox pad) opens its menu. Its settings
+and log are protagonist-swap.ini and protagonist-swap.log, made next to the DLL on first use.
+
+To leave it out: delete bin\winmm.dll (or set mod = off in protagonist-swap.ini). It is not needed by larp.
+On Linux, run-linux.sh asks Wine for this DLL (WINEDLLOVERRIDES winmm=n,b); without the file nothing happens.
+
+Game build 1.0.2.1 only; it checks the game's bytes and does nothing otherwise.
+Known: with the wardrobe setting on and a character picked whose body is not Lucia's or Jason's, an outfit chosen in the
+game's own wardrobe can be replaced by the character's default look.
