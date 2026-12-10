@@ -93,7 +93,7 @@ Taken from GIMZZY's larp build (GPL-3.0-or-later, see `NOTICE-GIMZZY.txt`, which
 ## Credits
 
 - **First person** (View's fourth step, the apartment fix), the fix for blurry phone calls and the **speedometer**: this fork (Villain-GH).
-- **First-person driving camera**, and all its updates and fixes: **Stygia** ([fp-drivecam](https://github.com/reqlay/fp-drivecam)), reimplemented here with Stygia's permission.
+- **First-person driving camera**, and all its updates and fixes: **Stygia** ([fp-drivecam](https://github.com/reqlay/fp-drivecam), MIT, v0.5.0: now with brake-to-stop suspension rebound, side-slope camber leveling and a wheelie side-peek scaled to the bike's chassis; its licence is kept in `crates/larp-loader/src/drivecam/LICENSE-fp-drivecam`), reimplemented here with Stygia's permission.
 - **Manual 6 gearbox**, its clutch and the gear and RPM reading the speedometer shows: **jackonick** ([jackonick/Manual-6](https://github.com/jackonick/Manual-6)), GPL-3.0-or-later.
 - **Protagonist Swap** (`bin\winmm.dll` in the release): **Sweet-Victory** ([protagonist-swap-mod](https://github.com/Sweet-Victory/protagonist-swap-mod)), GPL-3.0-or-later.
 - The rest as below.
