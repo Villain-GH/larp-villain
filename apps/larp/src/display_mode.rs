@@ -115,4 +115,12 @@ mod tests {
         assert_eq!(budget(5120, 2160), Some(0x960_0000));
         assert_eq!(budget(2560, 1600), Some(0x620_0000));
     }
+
+    #[test]
+    fn a_4k_output_with_its_ui_plane_gets_room_for_both() {
+        use crate::hooks::budget_for;
+        assert_eq!(budget_for(3840, 2160, false), None);
+        assert_eq!(budget_for(3840, 2160, true), Some(0x800_0000));
+        assert_eq!(budget_for(2560, 1440, true), budget_for(2560, 1440, false));
+    }
 }

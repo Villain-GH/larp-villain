@@ -2223,6 +2223,17 @@ mod ownerless_tests {
             free: Vec::new(),
             shapes: 0,
             ownerless: std::collections::VecDeque::new(),
+            placed_queue: std::collections::VecDeque::new(),
+            placed_live: 0,
+            used: Vec::new(),
+            placed_all: 0,
+            grave: std::collections::VecDeque::new(),
+            grave_base: 0,
+            grave_index: None,
+            placed_free: std::collections::VecDeque::new(),
+            made: Vec::new(),
+            placed_kept: 0,
+            pinned: None,
         };
         let placed = |n: u32| View::Placed(false, [n; 14], [n; 16]);
         let named = |views: &Views, words: [u32; 2], view: &View| {

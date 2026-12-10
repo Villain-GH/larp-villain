@@ -183,9 +183,12 @@ impl Pending {
         // A graphics pipeline draws asked for in earlier runs is made from
         // its blob and kept (`LARP_KEEP_DRAWN=1`, [`keep`]).
         let kept_for_list = !self.computes() && keep::kept_at_warm(&self.key);
+        // A state sibling of a pipeline on that list (`LARP_KEEP_SIBLINGS`,
+        // [`first::keeps_sibling`]): kept as a listed one is.
+        let sibling = !kept_for_list && self.asked.load(Ordering::Relaxed) == u64::MAX && first::keeps_sibling(self);
         // Handed to the urgent threads in play (`LARP_FIRST_DRAW=verify`,
         // [`first`]): kept as a listed one is.
-        let held = kept_for_list || self.wanted.load(Ordering::Relaxed);
+        let held = kept_for_list || sibling || self.wanted.load(Ordering::Relaxed);
         // A quad mask variant is kept once made (DILIH 7ee6ee3, #1640): made again, it was drawn whole.
         let quad = self.base.is_some();
         let warming = !self.computes() && !quad && !held && self.asked.load(Ordering::Relaxed) == u64::MAX;
@@ -212,6 +215,13 @@ impl Pending {
                 return;
             }
             made = host();
+        }
+        // bandaid (`LARP_MESH_WARM=1`): a mesh pipeline made in play on a pipeline worker is drawn with once
+        // into a list that never runs, so that the driver's compile of it happens here and not at its first draw.
+        if let Some(p) = made.as_ref() {
+            if p.mesh && mesh_warm() && WORKER_THREAD.get() && !HOLD.load(Ordering::Relaxed) {
+                warm_mesh(p);
+            }
         }
         let compute = made.is_some() && self.computes();
         let keep = made.is_none() || compute || quad || {
@@ -402,11 +412,14 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             start(p, REQUESTED);
         }
         if skips_while_made(p, cull) {
-            note_skip();
-            return None;
-        }
-        // (`LARP_CULL_FIRST`) The culling chain waits however long.
-        if waits_for_all() || cull {
+            // `LARP_ASYNC_GRACE`: one with a blob to load is waited for while the
+            // frame's grace lasts, and drawn in this frame if made ([`popin`]).
+            if !popin::grace_wait(p, frame) {
+                note_skip();
+                return None;
+            }
+        } else if waits_for_all() || cull {
+            // (`LARP_CULL_FIRST`) The culling chain waits however long.
             wait_for(p, frame, urgent);
         } else {
             wait(p, frame);
@@ -999,6 +1012,11 @@ fn start_urgent(p: &Arc<Pending>, at_creation: bool) -> bool {
     first::handed(p, at_creation);
     queue.urgent.push_back(p.clone());
     URGENT.notify_one();
+    // `LARP_URGENT_HELP`: more asks waiting than urgent threads free, an
+    // idle ordinary maker helps ([`popin`]).
+    if popin::behind(&queue) {
+        AVAILABLE.notify_one();
+    }
     true
 }
 
@@ -1046,6 +1064,17 @@ fn listed() {
             .filter(|listed| with_variant.contains(&listed.key()))
             .filter_map(|listed| Some(listed.graphics()?.target_set()))
             .collect();
+        // `LARP_KEEP_SIBLINGS`: the drawn list's shader sets, whole before the
+        // first is queued (the makers decide as they make, in any order).
+        if first::keep_siblings_cap() != 0 {
+            let t = Instant::now();
+            let drawn: Vec<&super::created::Listed> = list
+                .iter()
+                .filter(|l| l.shaders.iter().all(|(stage, _)| *stage != "compute") && keep::on_list(&l.key()))
+                .collect();
+            let sets = drawn.iter().map(|l| first::full_sig(l.shaders.iter().map(|(s, h)| (*s, h.as_str())))).collect();
+            first::set_drawn_sets(sets, drawn.len(), t.elapsed().as_millis());
+        }
         let [mut queued, mut variants, mut without_shader] = [0u64; 3];
         for listed in &list {
             let shaders: Option<Vec<Arc<Shader>>> = listed
@@ -1381,8 +1410,11 @@ impl Queue {
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
+        // `LARP_URGENT_HELP`: an ask handed to the urgent threads, ahead of the
+        // only queued ([`popin`]; the caller is an ordinary maker).
+        let p = requested.or_else(|| popin::take(self));
         // A queued entry can have been asked for since, and claimed.
-        let p = requested.or_else(|| {
+        let p = p.or_else(|| {
             std::iter::from_fn(|| self.queued.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
         })?;
         p.queue_state.store(MAKING, Ordering::Relaxed);
@@ -1423,6 +1455,70 @@ fn next() -> Arc<Pending> {
             return p;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// bandaid, `LARP_MESH_WARM=1` (off by default): see [`warm_mesh`]. In a heavy scene a frame of 2.9 s
+/// and one of 0.8 s were a translating thread inside `DispatchMesh`, in the driver, for a mesh pipeline the title
+/// had made in play: the driver compiles a mesh pipeline at its first draw, not at its creation.
+fn mesh_warm() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_MESH_WARM").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("pipelines: mesh pipelines made in play are drawn with once on the worker that made them (LARP_MESH_WARM=1)");
+        }
+        on
+    })
+}
+
+thread_local! {
+    /// This is a pipeline worker.
+    static WORKER_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The worker's list for [`warm_mesh`] and its allocator's lease.
+    static WARM_LIST: std::cell::RefCell<Option<(crate::allocators::Lease, windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Mesh pipelines warmed, and their ms.
+static WARMED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Records a mesh dispatch with `p` into this worker's own list, which is closed and never run (`LARP_MESH_WARM`).
+fn warm_mesh(p: &HostPipeline) {
+    use windows::core::Interface;
+    let Some(host) = crate::host::host() else { return };
+    let began = Instant::now();
+    WARM_LIST.with_borrow_mut(|slot| {
+        let opened = match slot.take() {
+            Some((lease, list)) => {
+                drop(lease);
+                crate::allocators::open(crate::allocators::DIRECT, &list).map(|lease| (lease, list))
+            }
+            None => crate::allocators::create(crate::allocators::DIRECT, &host.device),
+        };
+        let Ok((lease, list)) = opened else { return };
+        // SAFETY: an open list of ours that is closed below and never executed; live objects.
+        unsafe {
+            list.SetGraphicsRootSignature(&p.root);
+            list.SetPipelineState(&p.pso);
+            if let Ok(l6) = list.cast::<windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList6>() {
+                l6.DispatchMesh(1, 1, 1);
+            }
+            let _ = list.Close();
+        }
+        lease.closed();
+        *slot = Some((lease, list));
+    });
+    WARMED[0].fetch_add(1, Ordering::Relaxed);
+    WARMED[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    let n = WARMED[0].load(Ordering::Relaxed);
+    if n <= 16 || n.is_power_of_two() {
+        tracing::info!(
+            warmed = n,
+            ms_so_far = WARMED[1].load(Ordering::Relaxed) / 1000,
+            this_ms = began.elapsed().as_millis() as u64,
+            "pipelines: a mesh pipeline made in play drawn with once on its worker (LARP_MESH_WARM=1)"
+        );
     }
 }
 
@@ -1719,6 +1815,9 @@ pub(super) mod first;
 /// What the warm at the menu makes (`LARP_WARM`: `report`, `used`, `used_only`).
 pub(super) mod warm;
 
+/// Leftover pop-in with `LARP_COMPILE_ASYNC` (`LARP_URGENT_HELP`, `LARP_ASYNC_GRACE`).
+pub(super) mod popin;
+
 /// The layer's bulk workers in this crate (the pipeline makers, the blob
 /// writer) kept off a hybrid host's fast cores, by `LARP_BULK_CORES`
 /// (`off` unset; `report`, `1`, `after_warm`). The same rule as
@@ -1897,6 +1996,7 @@ fn workers() -> bool {
             let spawned = std::thread::Builder::new()
                 .name(format!("larp-pipelines-{i}"))
                 .spawn(|| {
+                    WORKER_THREAD.set(true);
                     // Below the title's own threads (loading, recording), except while
                     // the title is held at its menu ([`raise_in_hold`]).
                     let set_raised = |raised: bool| {
@@ -1913,7 +2013,10 @@ fn workers() -> bool {
                     loop {
                         let asked = Instant::now();
                         let p = next();
-                        let now = HOLD.load(Ordering::Relaxed) && raise_in_hold();
+                        // `LARP_URGENT_HELP`: an ask taken from the urgent threads, made at
+                        // normal priority ([`popin`]).
+                        let helping = popin::took();
+                        let now = (HOLD.load(Ordering::Relaxed) && raise_in_hold()) || helping.is_some();
                         if now != raised {
                             raised = now;
                             set_raised(raised);
@@ -1928,6 +2031,9 @@ fn workers() -> bool {
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
                         WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
+                        if let Some(took) = helping {
+                            popin::helped(took, began.elapsed());
+                        }
                         finished();
                     }
                 });
@@ -1961,8 +2067,10 @@ fn say_drained() {
             made_by_title_threads = MADE_HERE.load(Ordering::Relaxed),
             kept_for_draws = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
             kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
+            kept_siblings = first::siblings_kept(),
             released_unasked = RELEASED.load(Ordering::Relaxed),
             not_made_blob_on_disk = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
+            driver_fill = %super::fill::summary(),
             lasting_waits_kept = KEPT[0].load(Ordering::Relaxed),
             lasting_waits_lost = KEPT[1].load(Ordering::Relaxed),
             lasting_wait_ms = KEPT_MS.load(Ordering::Relaxed),

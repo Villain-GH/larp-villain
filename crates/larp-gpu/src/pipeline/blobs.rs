@@ -540,7 +540,11 @@ pub(crate) fn pipeline(
     if name.is_empty() {
         return create(None);
     }
-    if WARMING.get().0 && kind != "compute" && on_disk(name) {
+    let graphics = kind != "compute";
+    // On disk while the warm makes it for its blob alone: passed over, unless
+    // `LARP_DRIVER_FILL` wants it created for the driver's cache (`super::fill`).
+    let filling = WARMING.get().0 && graphics && on_disk(name);
+    if filling && !super::fill::wants(name) {
         WARMING.set((true, true));
         PASSED_OVER.fetch_add(1, Relaxed);
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
@@ -573,6 +577,9 @@ pub(crate) fn pipeline(
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     BLOB_BYTES.set(blob.len() as u64);
                     LOADED.fetch_add(1, Relaxed);
+                    if graphics {
+                        super::fill::created(name, filling, Some(created.elapsed()));
+                    }
                     crate::host::trail(|| {
                         format!(
                             "pipeline blobs: created {} from its blob in {:.1} ms",
@@ -622,6 +629,9 @@ pub(crate) fn pipeline(
     };
     COUNTS.without[kind].add(created.elapsed());
     MADE.fetch_add(1, Relaxed);
+    if graphics {
+        super::fill::created(name, filling, None);
+    }
     crate::host::trail(|| {
         format!(
             "pipeline blobs: made {} in {:.1} ms ({found})",
@@ -800,6 +810,9 @@ pub(crate) fn save_soon() {
     if now < LAST.load(Relaxed) + 20_000 {
         return;
     }
+    super::fill::flush();
+    // `LARP_URGENT_HELP` / `LARP_ASYNC_GRACE`: their line, if the counts changed.
+    super::make::popin::say("every 20 s");
     let written = COUNTS.written.load(Relaxed);
     if !super::created::waiting() && WRITTEN.load(Relaxed) == written && !super::make::keep::unsaved() {
         return;
@@ -817,8 +830,13 @@ pub(crate) fn end(drain: Duration) {
         std::thread::sleep(Duration::from_millis(10));
     }
     super::make::keep::save();
+    super::fill::flush();
+    if super::fill::mode() != super::fill::Mode::Off {
+        tracing::info!(fill = %super::fill::summary(), "LARP_DRIVER_FILL at the end");
+    }
     say("the end");
     super::make::first::say("the end");
+    super::make::popin::say("the end");
 }
 
 /// The counts' line, said `at` a save of the list, the end, or the

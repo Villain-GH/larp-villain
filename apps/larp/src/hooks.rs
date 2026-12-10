@@ -332,9 +332,14 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     }
 }
 
-/// The budget for a `w` x `h` output, or `None` at 4K (the stock).
+/// The budget for a `w` x `h` output, or `None` at 4K (the stock) unless
+/// the UI plane is kept at 4K too (`LARP_UI_PLANE`).
 pub(crate) fn backbuffer_budget_for(w: u32, h: u32) -> Option<u32> {
-    if (w, h) == (3840, 2160) || w == 0 || h == 0 {
+    budget_for(w, h, larp_hle::settings::ui_plane_at_4k())
+}
+
+pub(crate) fn budget_for(w: u32, h: u32, plane_at_4k: bool) -> Option<u32> {
+    if w == 0 || h == 0 || ((w, h) == (3840, 2160) && !plane_at_4k) {
         return None;
     }
     let surface = |w: u32, h: u32| u64::from(w.div_ceil(128)) * u64::from(h.div_ceil(128)) * 0x10000;

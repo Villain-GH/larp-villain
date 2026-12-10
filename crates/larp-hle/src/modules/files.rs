@@ -642,6 +642,16 @@ pub extern "system" fn ReadFile(
     // Opened before the read; the consumers of the bytes are told once they
     // are in, whether the read succeeded or failed (part may be written).
     larp_gpu::kernel_write_begins(buffer as usize, len as usize);
+    note_archive_read(file, len, overlapped); // `LARP_FILE_PATCH_LOG`
+    // `LARP_FILE_PATCH_DIR`'s compressed patches: where the read starts (the
+    // title's archive reads give it in an OVERLAPPED on a synchronous handle).
+    let patch_at = if !super::dstorage::patch::raw_any() {
+        None
+    } else if overlapped.is_null() {
+        position(file)
+    } else {
+        Some(overlapped_offset(overlapped))
+    };
     let noted = larp_gpu::stallstacks::title_wait(larp_gpu::stallstacks::Wait::ReadFile, file as usize, u64::from(len), 0); // `LARP_STALL_STACKS`
     let (done, error) = {
         // The kernel's write into a page that is not mapped fails the read
@@ -654,7 +664,25 @@ pub extern "system" fn ReadFile(
             file, buffer, len, read, overlapped,
         );
         // SAFETY: plain call.
-        (done, unsafe { GetLastError() })
+        let error = unsafe { GetLastError() };
+        if let (Some(at), true) = (patch_at, done != 0) {
+            // SAFETY: a read that succeeded (so it is complete: an
+            // overlapped one still under way returns 0): its count is in
+            // `read` or, where that is null, in the OVERLAPPED's
+            // InternalHigh (+8); its bytes are in `buffer`, which the title
+            // owns and lent us.
+            let n = unsafe {
+                if read.is_null() { overlapped.cast::<usize>().add(1).read_unaligned() } else { *read as usize }
+            };
+            if n > 0 && super::dstorage::patch::raw_overlaps(at, n) {
+                if let Some(path) = final_path(file) {
+                    // SAFETY: the bytes the read just wrote, still lent to
+                    // us; written from user mode, as the title's own writes.
+                    super::dstorage::patch::raw_apply(&path, at, unsafe { std::slice::from_raw_parts_mut(buffer, n) });
+                }
+            }
+        }
+        (done, error)
     };
     // An overlapped read still under way gets its bytes later, and nothing
     // here sees it end: its consumers are told now, before the bytes are in.
@@ -681,6 +709,46 @@ pub extern "system" fn ReadFile(
     // SAFETY: plain call.
     unsafe { SetLastError(error) };
     done
+}
+
+/// `LARP_FILE_PATCH_LOG` (`dstorage` `patch`): the title's own read of the
+/// archive it names, said with its offset (where the bytes of a piece the
+/// title inflates itself come from). Nothing unless the switch is set.
+fn note_archive_read(file: *mut c_void, len: u32, overlapped: *mut c_void) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("LARP_FILE_PATCH_LOG").is_some_and(|v| !v.is_empty())) {
+        return;
+    }
+    let Some(path) = final_path(file) else { return };
+    if !super::dstorage::patch::log_wants(&path) {
+        return;
+    }
+    let offset = if overlapped.is_null() { position(file) } else { Some(overlapped_offset(overlapped)) };
+    super::dstorage::patch::log_read(&path, offset, len);
+}
+
+/// The path a handle's file is open at (the host's), if it can be told.
+fn final_path(file: *mut c_void) -> Option<String> {
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+    let mut name = [0u16; 1024];
+    // SAFETY: the title's handle, read only; the buffer and its length.
+    let n = unsafe { GetFinalPathNameByHandleW(file, name.as_mut_ptr(), name.len() as u32, 0) } as usize;
+    (n > 0 && n < name.len()).then(|| String::from_utf16_lossy(&name[..n]))
+}
+
+/// The file offset an OVERLAPPED names: its two halves at +16 and +20.
+fn overlapped_offset(overlapped: *mut c_void) -> u64 {
+    let o = overlapped.cast::<u32>();
+    // SAFETY: an OVERLAPPED the caller passed to ReadFile, 32 bytes.
+    unsafe { u64::from(o.add(4).read_unaligned()) | (u64::from(o.add(5).read_unaligned()) << 32) }
+}
+
+/// A synchronous handle's file position, if it can be told.
+fn position(file: *mut c_void) -> Option<u64> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_CURRENT, SetFilePointerEx};
+    let mut at = 0i64;
+    // SAFETY: a zero move from the current position only reads it.
+    (unsafe { SetFilePointerEx(file, 0, &mut at, FILE_CURRENT) } != 0).then_some(at as u64)
 }
 
 /// The host CRT reads large requests straight into the caller's buffer

@@ -134,6 +134,8 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
     if value.eq_ignore_ascii_case("default") {
         return Some(None);
     }
+    // GIMZZY: the Xbox icons were called `off` before V4.5.
+    let value = if s.key == "key_icons" && value.eq_ignore_ascii_case("off") { "xbox" } else { value };
     if let Some(i) = s
         .choices
         .iter()
@@ -186,6 +188,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         },
         // GIMZZY: 3.0 wrote "on" for keyboard icons.
         Target::KeyIcons if text.trim().eq_ignore_ascii_case("on") => Some(1.0),
+        Target::KeyIcons if text.trim().eq_ignore_ascii_case("off") => Some(0.0),
         // One of the option's own values, by its text.
         Target::Reflex | Target::RayTracing | Target::Graphics | Target::Fullscreen | Target::MfgUnlock | Target::MfgUnlocker | Target::MemorySaver | Target::Speckle | Target::Theme(_) | Target::TextureCache | Target::KeyIcons | Target::VehicleCamera | Target::FirstPerson | Target::Switch(..) => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
@@ -227,7 +230,14 @@ fn ours(target: Target, value: Option<f64>) {
     use larp_gpu::reflex::{self, Mode};
     match target {
         Target::RayTracing => RT_MODE.store(value.map_or(2, |v| v as u8), std::sync::atomic::Ordering::Relaxed),
-        Target::Graphics => GFX_ULTRA.store(value == Some(1.0), std::sync::atomic::Ordering::Relaxed),
+        Target::Graphics => {
+            GFX_ULTRA.store(value == Some(1.0), std::sync::atomic::Ordering::Relaxed);
+            GFX_LOWER.store(match value {
+                Some(v) if v == 2.0 => 1,
+                Some(v) if v == 3.0 => 2,
+                _ => 0,
+            }, std::sync::atomic::Ordering::Relaxed);
+        }
         Target::Fullscreen => larp_gpu::ask_fullscreen(value == Some(1.0)),
         Target::MfgUnlock => larp_gpu::mfg_unlock::set(value == Some(1.0)),
         Target::MfgUnlocker => larp_gpu::mfg_unlocker::start(value.map(|v| v == 1.0)),
@@ -449,6 +459,19 @@ pub fn output_size() -> Option<(u32, u32)> {
     let s = guard.as_ref()?;
     let o = s.opts.iter().find(|o| matches!(o.def.target, Target::OutputSize { .. }))?;
     o.env.as_ref().map(|(_, v)| size_of(*v))
+}
+
+/// `LARP_UI_PLANE=on`: the title's interface in its own plane at a 4K output
+/// too (off unset: at 4K it is drawn into the picture, as the stock budget
+/// expects). With it the picture frame generation is handed as HUD-less is
+/// truly without the HUD, so the HUD and the minimap are not moved with the
+/// world in generated frames; the back-buffer block grows by the plane's two
+/// 4K buffers (`apps/larp` hooks' `backbuffer_budget`).
+pub fn ui_plane_at_4k() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_UI_PLANE").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "1" | "4k"))
+    })
 }
 
 /// The title's settings manager is hooked: its apply always, its update's
@@ -684,14 +707,27 @@ pub unsafe fn applying(block: *mut u8) {
     let first = !s.applied;
     s.applied = true;
     let mut ours = Vec::new();
+    // The title's own value of every field the layer knows, once: what its console preset holds,
+    // so a change can be told from no change (`settings       the title's own values: ...`).
+    let mut own = Vec::new();
     for o in &mut s.opts {
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
+        if first {
+            own.push(format!("{}={}", o.def.key, o.number(was)));
+        }
         // GIMZZY (DelusionFix's switch): the title's own TAA off while DLSS or FSR upscales, unless
         // the player set it.
-        let mut written = ultra(o.def).or_else(|| o.written());
+        // `graphics = performance` or `low` counts from the title's own value, so the
+        // value kept at the first look is the base (a later look reads what was written here).
+        let own_value = if first { was } else { o.title.unwrap_or(was) };
+        let mut written = ultra(o.def).or_else(|| o.written()).or_else(|| {
+            (o.def.page == Page::Untested)
+                .then(|| lower(o.def.key, GFX_LOWER.load(std::sync::atomic::Ordering::Relaxed), own_value))
+                .flatten()
+        });
         if written.is_none() && o.def.key == "taa" && std::env::var_os("LARP_BYPASS_GAME_TAA").is_some_and(|v| v == "1") && larp_gpu::dlss::on() {
             written = Some(0.0);
         }
@@ -736,6 +772,7 @@ pub unsafe fn applying(block: *mut u8) {
         unsafe { write(block, SCALING_MODE, Kind::I32, 0.0) };
     }
     if first {
+        println!("settings       the title's own values: {}", own.join(" "));
         println!(
             "settings       the title's first settings apply: {}",
             if ours.is_empty() {
@@ -796,13 +833,16 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
                 read(block, 0x63C, Kind::U32),
                 read(block, 0x640, Kind::U32)
             );
+            if ui_plane_at_4k() && *run == (3840, 2160) {
+                println!("ui layout      the UI plane kept on at a 4K output (LARP_UI_PLANE): the HUD stays out of generated frames");
+            }
             if let Some(f) = ON_OUTPUT.get() {
                 f(run.0, run.1);
             }
         }
         match *run {
             (0, _) | (_, 0) => {}
-            (3840, 2160) => write(block, 0x638, Kind::Bool, 0.0),
+            (3840, 2160) if !ui_plane_at_4k() => write(block, 0x638, Kind::Bool, 0.0),
             _ => {
                 write(block, 0x638, Kind::Bool, 1.0);
                 write(block, 0x63C, Kind::U32, 3840.0);
@@ -934,6 +974,99 @@ fn ultra(def: &Setting) -> Option<f64> {
     }
     let top = def.choices.last()?;
     (top.text == "ultra" || (def.key.starts_with("rt_") && top.text == "on")).then_some(top.value)
+}
+
+/// `graphics = performance` (1) or `low` (2), for slower cards: the title's quality
+/// settings that cost the card most, lowered from the title's own value `title`.
+/// Performance: one level under the title's (counted from ultra at most, never under low), and
+/// the detail distances at 0.75. Low: the lowest level, distances at 0.5. Ray tracing has its own
+/// setting and textures cost memory, not frame rate: both are left alone. `None`: not lowered.
+static GFX_LOWER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+const LOWERED_LEVELS: &[&str] = &[
+    "lighting_quality",
+    "global_illumination_quality",
+    "volumetrics_quality",
+    "water_quality",
+    "particle_quality",
+    "reflection_quality",
+    "mirror_quality",
+    "local_shadow_quality",
+    "directional_shadow_quality",
+    "subsurface_scatter_quality",
+    "alpha_transmission",
+    "tessellation",
+    "decal_quality",
+    "deepsurface_quality",
+    "fur_display_quality",
+    "hair_simulation_quality",
+];
+const LOWERED_DISTANCES: &[&str] = &["lod_scale", "grass_lod"];
+
+fn lower(key: &str, level: u8, title: f64) -> Option<f64> {
+    if level == 0 || !title.is_finite() {
+        return None;
+    }
+    let to = if LOWERED_LEVELS.contains(&key) {
+        if level == 1 { (title.min(3.0) - 1.0).max(0.0) } else { 0.0 }
+    } else if LOWERED_DISTANCES.contains(&key) {
+        if level == 1 { 0.75 } else { 0.5 }
+    } else {
+        return None;
+    };
+    // Never raise: a title value already at or under the aim stays.
+    (to < title).then_some(to)
+}
+
+#[cfg(test)]
+mod lower_tests {
+    use super::lower;
+
+    #[test]
+    fn performance_is_one_level_down_and_low_is_the_lowest() {
+        assert_eq!(lower("lighting_quality", 0, 1.0), None);
+        assert_eq!(lower("lighting_quality", 1, 1.0), Some(0.0));
+        assert_eq!(lower("local_shadow_quality", 1, 2.0), Some(1.0));
+        assert_eq!(lower("local_shadow_quality", 2, 2.0), Some(0.0));
+        // The console's 4 (over ultra) counts as ultra.
+        assert_eq!(lower("volumetrics_quality", 1, 4.0), Some(2.0));
+        assert_eq!(lower("volumetrics_quality", 2, 4.0), Some(0.0));
+        // Already at low: nothing to write.
+        assert_eq!(lower("reflection_quality", 1, 0.0), None);
+        assert_eq!(lower("reflection_quality", 2, 0.0), None);
+    }
+
+    #[test]
+    fn distances_go_down_only() {
+        assert_eq!(lower("lod_scale", 1, 1.0), Some(0.75));
+        assert_eq!(lower("grass_lod", 2, 1.0), Some(0.5));
+        assert_eq!(lower("lod_scale", 1, 0.5), None);
+        assert_eq!(lower("lod_scale", 2, 0.5), None);
+    }
+
+    #[test]
+    fn ray_tracing_textures_and_the_rest_are_left_alone() {
+        for key in ["rt_directional_shadows", "rt_dynamic_shadows", "texture_quality", "tex_lod_scale_global", "taa", "motion_blur", "bvh_quality"] {
+            assert_eq!(lower(key, 1, 3.0), None, "{key}");
+            assert_eq!(lower(key, 2, 3.0), None, "{key}");
+        }
+        assert_eq!(lower("lighting_quality", 1, f64::NAN), None);
+    }
+
+    /// Every key named here is a setting the layer knows, with the levels or distances expected.
+    #[test]
+    fn every_lowered_key_is_a_known_setting_that_holds_the_value() {
+        for key in super::LOWERED_LEVELS.iter().chain(super::LOWERED_DISTANCES) {
+            let def = larp_game::settings::SETTINGS.iter().find(|s| s.key == *key).unwrap_or_else(|| panic!("{key} is no setting"));
+            for level in [1, 2] {
+                for title in [1.0, 2.0, 3.0, 4.0] {
+                    if let Some(v) = lower(key, level, title) {
+                        assert!(def.choices.iter().any(|c| c.value == v), "{key}: {v} is no choice");
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// What `key` is written as: `written` (ours, or `None` to leave the title's `title`), raised

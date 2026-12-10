@@ -35,6 +35,7 @@ use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 
 mod destinations;
+pub(crate) mod patch;
 mod prefetch;
 pub(crate) mod stats;
 mod store;
@@ -161,7 +162,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, id, name: name.into() });
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(file, id, name.into()));
     put(out, file)
 }
 
@@ -280,6 +281,47 @@ struct File {
     id: Option<store::FileId>,
     /// The path as the title gave it (the prefetch list's key).
     name: Box<str>,
+    /// Per-worker reopened handles so concurrent `seek_read` calls don't
+    /// serialize on Windows' kernel `FILE_OBJECT` lock (LarpCity #3951, ~4x
+    /// faster parallel archive reads; ported from vodka).
+    readers: Mutex<Vec<std::fs::File>>,
+    no_readers: AtomicBool,
+}
+
+impl File {
+    fn new(file: std::fs::File, id: Option<store::FileId>, name: Box<str>) -> Self {
+        Self {
+            file,
+            id,
+            name,
+            readers: Mutex::new(Vec::new()),
+            no_readers: AtomicBool::new(false),
+        }
+    }
+
+    /// A handle of its own for one read (`None`: use the shared one).
+    fn reader(&self) -> Option<std::fs::File> {
+        if let Some(reader) = self.readers.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+            return Some(reader);
+        }
+        if self.no_readers.load(Ordering::Relaxed) {
+            return None;
+        }
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, ReOpenFile};
+        const GENERIC_READ: u32 = 0x8000_0000;
+        // SAFETY: `self.file` is an open handle; the reopened handle is owned by us.
+        let handle = unsafe { ReOpenFile(self.file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, 0) };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            if !self.no_readers.swap(true, Ordering::Relaxed) {
+                tracing::debug!(error = %std::io::Error::last_os_error(), "dstorage: ReOpenFile failed; using shared handle");
+            }
+            return None;
+        }
+        // SAFETY: freshly opened handle owned exclusively by this `File`.
+        Some(unsafe { std::fs::File::from_raw_handle(handle) })
+    }
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -1016,6 +1058,13 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     }
     let bc = ((options & BCPACK) >> 1) as u8;
     let size = request.destination_size as usize;
+    // `LARP_FILE_PATCH_LOG` / `LARP_FILE_PATCH_DIR` ([`patch`]): a zlib piece
+    // of an archive served modded after it is inflated.
+    let name = file_name(request);
+    if let Some(name) = name {
+        patch::log_request(name, request.offset, request.source_size, request.destination_size, options);
+    }
+    let patched = if bc == 0 && options & ZLIB != 0 { name.and_then(|n| patch::find(n, request.offset)) } else { None };
     if options & (ZLIB | BCPACK) == 0 {
         if request.source_size > request.destination_size {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
@@ -1068,10 +1117,22 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         return Ok(Served::Stored);
     }
     let source = unpacked_source(request, bc)?;
+    // A zlib request from title memory (the title read the archive's bytes
+    // itself): a keyed patch is found by the source's first bytes.
+    let patched = match patched {
+        None if bc == 0 && options & ZLIB != 0 && options & MEMORY_SOURCE != 0 => {
+            patch::log_memory_request(&source, request.destination_size, options);
+            patch::find_by_source(&source)
+        }
+        p => p,
+    };
     let mut kept = None;
     stats::timed(Phase::Write, || {
         into_destination(request, into, size, |out| {
             let n = unpack(request, bc, tables, &source, out)?;
+            if let Some(patch) = patched {
+                patch.apply(&mut out[..n]);
+            }
             if let Some(wanted) = &wanted {
                 kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
             }
@@ -1088,6 +1149,16 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         "dstorage: request done"
     );
     Ok(Served::Decoded)
+}
+
+/// The path the title opened a request's file by (none for a memory source).
+fn file_name(request: &Request) -> Option<&str> {
+    if request.options & MEMORY_SOURCE != 0 || request.source.is_null() {
+        return None;
+    }
+    // SAFETY: a file object we created; the title keeps it open until the
+    // request completes.
+    Some(&unsafe { &*request.source.cast::<Instance<File>>() }.state.name)
 }
 
 /// The store's name for a request's file (none for a memory source).
@@ -1279,7 +1350,8 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     }
     // SAFETY: a file object we created; the title keeps it open.
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
-    let file = &state.file;
+    let owned = state.reader();
+    let file = owned.as_ref().unwrap_or(&state.file);
     let mut done = 0;
     let result = loop {
         if done == out.len() {
@@ -1291,6 +1363,9 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
             Err(error) => break Err(from_win32(&error)),
         }
     };
+    if let Some(reader) = owned {
+        state.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
+    }
     if result.is_ok() && prefetch::active() {
         prefetch::on_read(&state.name, request.offset, out.len() as u64);
     }

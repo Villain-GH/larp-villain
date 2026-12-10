@@ -296,9 +296,13 @@ struct Sig {
     pixel: u64,
 }
 
+fn fnv(h: u64, s: &str) -> u64 {
+    s.bytes().fold(h, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
+}
+
+const BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+
 fn sig_of(p: &Pending) -> Sig {
-    let fnv = |h: u64, s: &str| s.bytes().fold(h, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
-    const BASIS: u64 = 0xcbf2_9ce4_8422_2325;
     let (mut full, mut geometry, mut pixel) = (BASIS, BASIS, 0);
     for s in &p.shaders {
         full = fnv(fnv(full, s.stage), &s.hash);
@@ -309,6 +313,90 @@ fn sig_of(p: &Pending) -> Sig {
         }
     }
     Sig { full, geometry, pixel }
+}
+
+/// [`Sig::full`] of a shader set given as (stage, hash) pairs, in the
+/// pipeline's order (a listed creation's, `super::created::Listed`).
+pub(in crate::pipeline) fn full_sig<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>) -> u64 {
+    shaders.fold(BASIS, |full, (stage, hash)| fnv(fnv(full, stage), hash))
+}
+
+// --- LARP_KEEP_SIBLINGS ------------------------------------------------------
+
+/// `LARP_KEEP_SIBLINGS` (off unless set; `1` or `on`: up to 6,000; a number
+/// of 2 or more: up to that many): the warm also keeps the state siblings
+/// of the pipelines the drawn list names (same shaders, other state; not
+/// on the list themselves), made from their blobs, as it keeps the listed
+/// ones (`super::keep::kept_at_warm`), so a sibling's first draw in play
+/// finds it made instead of loading its blob then (45-890 ms each on the
+/// urgent threads, 8 Dec 2026; the title waits or, with
+/// `LARP_COMPILE_ASYNC=1`, the draw is left out until it is made).
+///
+/// In the user's 23-minute session of 7 Dec: 560 first-draw makes in play,
+/// 155 of them state siblings of a drawn pipeline; 3,450 listed state
+/// siblings with 124 MB of blobs. The shader sets are taken from the whole
+/// list before the first is queued ([`set_drawn_sets`]), so the order the
+/// workers make them in does not matter. Pipelines the title creates in
+/// play are kept the same way.
+pub(in crate::pipeline) fn keep_siblings_cap() -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let cap = match std::env::var("LARP_KEEP_SIBLINGS").as_deref().map(str::trim) {
+            Err(_) | Ok("") | Ok("0") | Ok("off") => 0,
+            Ok("1") | Ok("on") => 6000,
+            Ok(n) => n.parse::<u64>().unwrap_or_else(|_| {
+                tracing::warn!("keep siblings: LARP_KEEP_SIBLINGS={n} is none of 0, 1, on and a count; off");
+                0
+            }),
+        };
+        if cap != 0 {
+            tracing::info!(
+                cap,
+                "keep siblings (LARP_KEEP_SIBLINGS): the warm keeps the state siblings of the drawn list's pipelines, made \
+                 from their blobs"
+            );
+        }
+        cap
+    })
+}
+
+/// The shader sets the drawn list names ([`set_drawn_sets`]).
+static DRAWN_SETS: OnceLock<HashSet<u64>> = OnceLock::new();
+/// State siblings kept so far.
+static SIBLINGS_KEPT: AtomicU64 = AtomicU64::new(0);
+
+/// The shader sets of the listed creations the drawn list names, found
+/// before the first listed one is queued (`super::listed`).
+pub(in crate::pipeline) fn set_drawn_sets(sets: HashSet<u64>, of: usize, ms: u128) {
+    tracing::info!(
+        drawn_listed = of,
+        shader_sets = sets.len(),
+        ms = ms as u64,
+        "keep siblings (LARP_KEEP_SIBLINGS): shader sets of the drawn list"
+    );
+    let _ = DRAWN_SETS.set(sets);
+}
+
+/// Whether the maker keeps `p` as a state sibling of a drawn pipeline
+/// (counted against [`keep_siblings_cap`]): a graphics pipeline, not on the
+/// drawn list, with the shaders of one on it.
+pub(in crate::pipeline) fn keeps_sibling(p: &Pending) -> bool {
+    let cap = keep_siblings_cap();
+    if cap == 0 || p.computes() || p.base.is_some() {
+        return false;
+    }
+    let Some(sets) = DRAWN_SETS.get() else {
+        return false;
+    };
+    if !sets.contains(&sig_of(p).full) || super::keep::on_list(&p.key) {
+        return false;
+    }
+    SIBLINGS_KEPT.fetch_add(1, Relaxed) < cap
+}
+
+/// State siblings kept so far (capped at [`keep_siblings_cap`]).
+pub(in crate::pipeline) fn siblings_kept() -> u64 {
+    SIBLINGS_KEPT.load(Relaxed).min(keep_siblings_cap())
 }
 
 /// Sibling classes of a first-draw make (by its first ask, [`first_ask`]).
@@ -635,6 +723,15 @@ pub(in crate::pipeline) fn urgent_busy() -> u64 {
     URGENT_BUSY.load(Relaxed)
 }
 
+/// Urgent threads started ([`urgent_threads`]).
+static URGENT_STARTED: AtomicU64 = AtomicU64::new(0);
+
+/// Urgent threads started and not making a pipeline now (`LARP_URGENT_HELP`,
+/// `super::popin`; the blob thread counted though it takes only loads).
+pub(in crate::pipeline) fn urgent_free() -> u64 {
+    URGENT_STARTED.load(Relaxed).saturating_sub(URGENT_BUSY.load(Relaxed))
+}
+
 /// `p` was handed to the urgent threads, at a creation or a draw.
 pub(in crate::pipeline) fn handed(p: &Pending, at_creation: bool) {
     let _ = p.urgent_at.compare_exchange(u64::MAX, crate::host::now_us(), Relaxed, Relaxed);
@@ -659,7 +756,10 @@ pub(in crate::pipeline) fn urgent_threads() -> bool {
             let name = if i == BLOB_THREAD { "larp-pipelines-urgent-blob".to_owned() } else { format!("larp-pipelines-urgent-{i}") };
             let spawned = std::thread::Builder::new().name(name).spawn(move || urgent_thread(i));
             match spawned {
-                Ok(_) => running = true,
+                Ok(_) => {
+                    running = true;
+                    URGENT_STARTED.fetch_add(1, Relaxed);
+                }
                 Err(e) => tracing::warn!(error = %e, "first draw: an urgent pipeline thread not started"),
             }
         }

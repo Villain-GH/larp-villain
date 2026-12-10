@@ -192,6 +192,8 @@ pub fn run(
     // LARP_MANUAL=0 leaves it out).
     // SAFETY: the image stays mapped, and no title code has run yet.
     unsafe { larp_hle::manual_gearbox::install(image.base()) };
+    // The player's car by the game's own word (shift taps were taken on foot beside a parked car).
+    larp_hle::manual_gearbox::set_in_vehicle(larp_loader::drivecam::player_in_vehicle);
     // First person as a fourth View step (on unless LARP_FIRST_PERSON=0; off: the title is not touched).
     let size = image.info().size_of_image as usize;
     // SAFETY: the image stays mapped and nothing of it has run yet.
@@ -200,6 +202,13 @@ pub fn run(
         // with ours in, it stays off.
         larp_hle::firstperson::disable();
         println!("first person: GIMZZY's own first-person view is off (View's fourth step is in)");
+    }
+    // Driving camera dynamics in first person, by Stygia (LARP_FP_DRIVECAM=0 leaves them out).
+    // SAFETY: as above; the image stays mapped and nothing of it has run yet.
+    match unsafe { larp_loader::drivecam::install(image.base(), std::env::current_exe().ok().and_then(|e| e.parent().map(std::path::Path::to_path_buf)).unwrap_or_default()) } {
+        Some(larp_loader::drivecam::Hooked::Done) => println!("fp-drivecam: first-person driving camera by Stygia is in"),
+        Some(other) => println!("fp-drivecam: not in ({other:?})"),
+        None => {}
     }
     // `LARP_GRAPH_NODES=report` (unset: nothing placed): which node or child
     // job a long task-graph join waited for. Report only. Also places

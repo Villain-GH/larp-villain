@@ -106,19 +106,25 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), Stri
 fn replacements() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
     let shaders = repo.join("shaders");
-    let sources = shaders.join("replace");
-    let out = repo.join("target").join("shader-replace");
+    replacements_in(&shaders, &shaders.join("replace"), &repo.join("target").join("shader-replace"), true);
+    // vodka's replacements that this build's own set lacks (`shaders/replace-vodka`): compiled
+    // beside the set, never loaded by it. Copy one (its `.dxil`, `.views`, `.interface`) into
+    // `bin\shader-replace` to try it. A file that does not compile is only a warning.
+    replacements_in(&shaders, &shaders.join("replace-vodka"), &repo.join("target").join("shader-replace-vodka"), false);
+}
+
+fn replacements_in(shaders: &Path, sources: &Path, out: &Path, strict: bool) {
     println!("cargo:rerun-if-changed={}", shaders.display());
     println!("cargo:rerun-if-changed={}", out.display());
     println!("cargo:rerun-if-env-changed=DXC");
-    let Ok(entries) = std::fs::read_dir(&sources) else {
+    let Ok(entries) = std::fs::read_dir(sources) else {
         return;
     };
     let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     files.sort();
-    std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
+    std::fs::create_dir_all(out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
     let mut include = None;
-    newest_include(&shaders, &mut include);
+    newest_include(shaders, &mut include);
     let mut compiler: Option<PathBuf> = None;
     let mut failed: Vec<String> = Vec::new();
     for path in &files {

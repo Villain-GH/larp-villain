@@ -37,6 +37,11 @@
 //! [`TAP`] gives the game its own action back, in automatic at once). A
 //! downshift that would over-rev is refused. `LARP_MANUAL_KEYS=up,down`
 //! picks other buttons (names: A B X Y LB RB LS RS UP DOWN LEFT RIGHT VIEW).
+//! LB held (manual) is the clutch: the gearbox's drive state (`+0x50`) is 3, no
+//! torque to the wheels, from each update's return to the next's entry, where
+//! the game's own comes back (`LARP_MANUAL_CLUTCH=<button>`, `off` none).
+//! Optional layer hooks: [`set_in_vehicle`] (the game's word on sitting in a
+//! vehicle: nothing on foot) and [`set_reading_sink`] (readings for a gauge).
 //! `LARP_MANUAL_LOG=1` logs the gearboxes twice a second.
 //! `LARP_MANUAL_HUD=<file>`: a line for the gear display (`Gear-Overlay.ps1`)
 //! is kept in that file, rewritten when it changes (at most ten times a second):
@@ -63,6 +68,11 @@ const HIGHEST: u64 = 0xd8;
 const LOWEST: u64 = 0xdc;
 const REVERSE: u64 = 0xe4;
 const FIRST: u64 = 0xe8;
+/// The gearbox's drive state (`0x145199b70`, after the update, gives the wheels the engine's torque by it:
+/// 0 all, 1 and 2 all unless the byte at +0x6c is set, 3 none, 4 times the clutch at +0x58, others none).
+const DRIVE_STATE: u64 = 0x50;
+/// The state the clutch held puts it in: no torque to the wheels.
+const DRIVE_NONE: i32 = 3;
 
 /// A press shorter than this is a shift; longer, the game gets the button.
 const TAP: Duration = Duration::from_millis(250);
@@ -153,10 +163,126 @@ static KEYS: LazyLock<(u32, u32)> = LazyLock::new(|| {
 });
 
 static LOG: LazyLock<bool> = LazyLock::new(|| env_on("LARP_MANUAL_LOG"));
+/// `LARP_MANUAL_DUMP=1`: the player's gearbox and its handling data in the log, once a car (to find more
+/// of the car's figures: its power, its brakes).
+static DUMP: LazyLock<bool> = LazyLock::new(|| env_on("LARP_MANUAL_DUMP"));
+
+/// Whether `len` bytes at `at` are committed and readable (one region).
+fn readable(at: u64, len: u64) -> bool {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
+    // SAFETY: a query of our own address space into a struct of ours.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    let n = unsafe { VirtualQuery(at as *const _, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
+    n != 0
+        && info.State == MEM_COMMIT
+        && info.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0
+        && at + len <= info.BaseAddress as u64 + info.RegionSize as u64
+}
+
+/// # Safety
+/// `gb` is a live gearbox.
+unsafe fn dump(gb: u64, idle: f32, top: f32) {
+    let words = |at: u64, len: u64| -> String {
+        (0..len / 4)
+            .map(|i| {
+                // SAFETY: the caller's promise for the gearbox; the handling pointer checked below.
+                let bits: u32 = unsafe { rd(at, 4 * i) };
+                let v = f32::from_bits(bits);
+                if v.is_finite() && v != 0.0 && v.abs() > 1e-6 && v.abs() < 1e7 { format!("{v}") } else { format!("#{bits:x}") }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    tracing::info!(gearbox = format_args!("{gb:#x}"), idle_rpm = idle * 9.549_297, top_rpm = top * 9.549_297, words = %words(gb, 0x100), "manual gearbox dump: gearbox");
+    // SAFETY: as above.
+    let handling: u64 = unsafe { rd(gb, 0x08) };
+    // `LARP_MANUAL_DUMP_DIR=<folder>`: 64 KB around it in a file (raw bytes, 4 KB pages that are not
+    // readable left zero), named by the transmission's address, for offline search.
+    if pointer_ok(handling)
+        && let Some(dir) = std::env::var_os("LARP_MANUAL_DUMP_DIR")
+    {
+        let from = (handling & !0xfff).saturating_sub(0x8000);
+        let mut bytes = vec![0u8; 0x10000];
+        for page in 0..16u64 {
+            let at = from + page * 0x1000;
+            if readable(at, 0x1000) {
+                // SAFETY: committed, readable, a page of our own address space.
+                unsafe { std::ptr::copy_nonoverlapping(at as *const u8, bytes.as_mut_ptr().add(page as usize * 0x1000), 0x1000) };
+            }
+        }
+        let path = std::path::Path::new(&dir).join(format!("handling-{handling:x}-from-{from:x}-idle{:.0}-top{:.0}.bin", idle * 9.549_297, top * 9.549_297));
+        match std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, &bytes)) {
+            Ok(()) => tracing::info!(path = %path.display(), "manual gearbox dump: 64 KB written"),
+            Err(e) => tracing::warn!(error = %e, "manual gearbox dump: not written"),
+        }
+    }
+    if pointer_ok(handling) {
+        for part in (0..4u64).take_while(|p| readable(handling + p * 0x100, 0x100)) {
+            tracing::info!(handling = format_args!("{handling:#x}"), from = format_args!("+{:#x}", part * 0x100), words = %words(handling + part * 0x100, 0x100), "manual gearbox dump: handling");
+        }
+    }
+}
+
+/// The clutch button: held in manual while driving, the drive is out after every gearbox update (the
+/// throttle revs the engine, the wheels are free), and the title does not see the button. `LARP_MANUAL_CLUTCH=<button>` (default LB, the game's holster / trunk button in a car;
+/// on foot it passes untouched), `off` for none.
+static CLUTCH_KEY: LazyLock<u32> = LazyLock::new(|| match std::env::var("LARP_MANUAL_CLUTCH") {
+    Ok(v) if matches!(v.trim(), "0" | "off" | "none") => 0,
+    Ok(v) => pad::named(&v).unwrap_or_else(|| {
+        tracing::warn!(key = %v, "LARP_MANUAL_CLUTCH: not a button name; LB kept");
+        pad::LB
+    }),
+    Err(_) => pad::LB,
+});
+/// What the gearbox shows of the player's car, for a layer's gauge ([`set_reading_sink`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Reading {
+    /// Engine revs now.
+    pub rpm: f32,
+    /// The engine's top (its rev limiter), rpm.
+    pub top_rpm: f32,
+    /// -1 reverse, 0 neutral, 1.. the forward gears.
+    pub gear: i32,
+    /// The clutch button is held.
+    pub clutch: bool,
+    /// Manual (else automatic).
+    pub manual: bool,
+}
+
+static IN_VEHICLE: std::sync::OnceLock<fn() -> Option<bool>> = std::sync::OnceLock::new();
+static SINK: std::sync::OnceLock<fn(Reading)> = std::sync::OnceLock::new();
+
+/// Optional, from the layer, once: whether the player sits in a vehicle by the game's own word (for example
+/// the natives IS_PED_SITTING_IN_ANY_VEHICLE and not IS_PED_ON_FOOT, see SPEC.md); `None` when it cannot
+/// tell. With it the mod never acts on foot (the player's car is otherwise found by its throttle alone, and
+/// a parked car beside the player can look like it). Without it, as before.
+pub fn set_in_vehicle(f: fn() -> Option<bool>) {
+    let _ = IN_VEHICLE.set(f);
+}
+
+/// Optional, from the layer, once: called with each update of the player's gearbox while the player sits in
+/// a vehicle, for a gauge drawn by the layer (rpm, limiter, gear, clutch).
+pub fn set_reading_sink(f: fn(Reading)) {
+    let _ = SINK.set(f);
+}
+
+fn in_vehicle() -> Option<bool> {
+    IN_VEHICLE.get().and_then(|f| f())
+}
+
+/// The clutch is held (manual, driving).
+static CLUTCH: AtomicBool = AtomicBool::new(false);
+/// The player's gearbox and its own drive state, while the clutch held replaced it (put back at the next
+/// update's entry, so the gearbox's own logic never sees ours).
+static DRIVE_SAVED: Mutex<Option<(u64, i32)>> = Mutex::new(None);
 
 /// Whether the player drives a car with a gearbox right now.
 fn driving() -> bool {
-    PLAYER.load(Relaxed) != 0 && ms().saturating_sub(PLAYER_SEEN.load(Relaxed)) < 300
+    // The layer's word first ([`set_in_vehicle`]): on foot beside a car whose throttle looks like the pad's,
+    // nothing.
+    in_vehicle() != Some(false)
+        && PLAYER.load(Relaxed) != 0
+        && ms().saturating_sub(PLAYER_SEEN.load(Relaxed)) < 300
 }
 
 /// Pad-side state of the two shift buttons.
@@ -193,8 +319,23 @@ pub fn filter_pad(buttons: u32, left_trigger: f32, right_trigger: f32, now: Inst
     TRIGGERS[0].store(left_trigger.to_bits(), Relaxed);
     TRIGGERS[1].store(right_trigger.to_bits(), Relaxed);
     let mut side = PAD.lock().unwrap_or_else(PoisonError::into_inner);
-    let (out, shift, toggled) = step(&mut side, buttons, now, driving(), MANUAL.load(Relaxed), *KEYS);
+    let (mut out, shift, toggled) = step(&mut side, buttons, now, driving(), MANUAL.load(Relaxed), *KEYS);
     drop(side);
+    // In manual, in a car (by the layer's word when it has one, else the found car): the clutch button is
+    // the clutch's alone, held or not, so the game never gets it there (LB, the drive-by weapon, came
+    // through whenever the found car was lost for a moment, and in manual the press to put it away did not).
+    let in_car = match in_vehicle() {
+        Some(inside) => inside,
+        None => driving(),
+    };
+    let ours = *CLUTCH_KEY != 0 && MANUAL.load(Relaxed) && in_car;
+    let clutch = ours && buttons & *CLUTCH_KEY != 0;
+    if CLUTCH.swap(clutch, Relaxed) != clutch && *LOG {
+        tracing::info!(clutch, "manual gearbox: clutch {}", if clutch { "in" } else { "out" });
+    }
+    if ours {
+        out &= !*CLUTCH_KEY;
+    }
     if toggled {
         let on = !MANUAL.load(Relaxed);
         MANUAL.store(on, Relaxed);
@@ -431,6 +572,11 @@ unsafe extern "C" fn update_entered(regs: *mut Regs) {
     if !pointer_ok(gb) {
         return;
     }
+    // The drive state the clutch replaced after the last update: the game's own back first.
+    if let Some((saved_gb, state)) = DRIVE_SAVED.lock().ok().and_then(|mut s| s.take_if(|s| s.0 == gb)) {
+        // SAFETY: the gearbox the title is about to update.
+        unsafe { wr(saved_gb, DRIVE_STATE, state) };
+    }
     // SAFETY: the update's float arguments as the thunk saved them; the fifth
     // argument on the caller's stack, above the return address (`ret` is that slot).
     let (throttle, idle, redline, revs_now) = unsafe {
@@ -462,6 +608,10 @@ unsafe extern "C" fn update_entered(regs: *mut Regs) {
             HELD.store(-1, Relaxed);
             PENDING.store(0, Relaxed);
             tracing::info!(gearbox = format_args!("{gb:#x}"), gears = b.gears, first = b.first, "manual gearbox: the player's car found");
+            if *DUMP {
+                // SAFETY: the gearbox the title is updating; its handling pointer checked before it is read.
+                unsafe { dump(gb, idle, redline) };
+            }
         }
         PLAYER_SEEN.store(now, Relaxed);
     }
@@ -482,8 +632,28 @@ unsafe extern "C" fn update_entered(regs: *mut Regs) {
             redline_rpm: (redline * 9.549_297).max(0.0) as u32,
             refused: refused_lately(),
         });
+        // The layer's gauge ([`set_reading_sink`]): in manual and automatic alike, only while the player sits
+        // in a vehicle.
+        let shown_gear = if b.reverse >= 0 && b.engaged == b.reverse {
+            -1
+        } else if b.engaged < b.first {
+            0
+        } else {
+            b.engaged - b.first + 1
+        };
+        if in_vehicle() != Some(false)
+            && let Some(sink) = SINK.get()
+        {
+            sink(Reading {
+                rpm: (revs_now * 9.549_297).max(0.0),
+                top_rpm: redline * 9.549_297,
+                gear: shown_gear,
+                clutch: CLUTCH.load(Relaxed),
+                manual: MANUAL.load(Relaxed),
+            });
+        }
     }
-    if !player || PLAYER.load(Relaxed) != gb || !MANUAL.load(Relaxed) || !b.sane() {
+    if !player || PLAYER.load(Relaxed) != gb || !MANUAL.load(Relaxed) || !b.sane() || in_vehicle() == Some(false) {
         return;
     }
     // SAFETY: the ratio table of a sane gearbox has `gears` entries.
@@ -531,6 +701,17 @@ unsafe extern "C" fn update_returned(_rax: u64, slot: *mut u64) {
         *slot = ret;
         wr(gb, HIGHEST, highest);
         wr(gb, LOWEST, lowest);
+        // The clutch held: no torque to the wheels for the rest of this step (the drivetrain after the
+        // update reads the drive state); the game's own state goes back at the next update's entry.
+        if CLUTCH.load(Relaxed) && PLAYER.load(Relaxed) == gb {
+            let own: i32 = rd(gb, DRIVE_STATE);
+            if (0..=4).contains(&own) {
+                if let Ok(mut saved) = DRIVE_SAVED.lock() {
+                    *saved = Some((gb, own));
+                }
+                wr(gb, DRIVE_STATE, DRIVE_NONE);
+            }
+        }
     }
 }
 
@@ -586,13 +767,14 @@ fn hud_line() -> String {
     };
     let refused = refused_lately();
     format!(
-        "{} {} {} {:.3} {} {}",
+        "{} {} {} {:.3} {} {} {}",
         u8::from(driving()),
         u8::from(MANUAL.load(Relaxed)),
         gear,
         f32::from_bits(SHOWN_REVS.load(Relaxed)),
         SHOWN_RPM.load(Relaxed),
-        u8::from(refused)
+        u8::from(refused),
+        u8::from(CLUTCH.load(Relaxed))
     )
 }
 
@@ -643,7 +825,7 @@ pub unsafe fn install(base: usize) {
             at = format_args!("{:#x}", PREFERRED + UPDATE),
             manual = MANUAL.load(Relaxed),
             keys = ?*KEYS,
-            "manual gearbox hooked (both shift buttons together switch it; LARP_MANUAL_KEYS up,down)"
+            "manual gearbox hooked (both shift buttons together switch it; LARP_MANUAL_KEYS up,down; clutch LARP_MANUAL_CLUTCH)"
         ),
         Err(e) => tracing::warn!(error = %e, "manual gearbox: update 0x145199c60 not hooked (another build?)"),
     }

@@ -327,7 +327,7 @@ mod sampler {
                     None if each > 0 => "-".to_string(),
                     None => "off".to_string(),
                 };
-                let name = Row { band: Band::Plain, spans: vec![span(0, "GIMZZY V4", Tone::Value)] };
+                let name = Row { band: Band::Plain, spans: vec![span(0, "GIMZZY V4.5", Tone::Value)] };
                 let rows = vec![name, row("FPS", native, Tone::Value), row("FG FPS", generated, Tone::Rgb(GENERATED))];
                 return Panel { columns: NARROW, rows };
             }
@@ -419,7 +419,7 @@ mod sampler {
             if waiting > 0 {
                 rows.push(line("compiling", format!("{making} now, {} queued", waiting.saturating_sub(making)), Tone::Fixed));
             }
-            rows.push(line("GIMZZY", "V4".to_string(), Tone::Dim));
+            rows.push(line("GIMZZY", "V4.5".to_string(), Tone::Dim));
             Panel { columns: COLUMNS, rows }
         }
     }

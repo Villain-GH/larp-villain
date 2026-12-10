@@ -30,6 +30,7 @@ pub use console_insn::patches_start;
 mod crash;
 mod crash_dump;
 mod detour;
+pub mod drivecam;
 pub mod first_person;
 pub mod phone_focus;
 mod hooks;

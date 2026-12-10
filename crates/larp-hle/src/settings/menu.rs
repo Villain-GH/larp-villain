@@ -553,7 +553,7 @@ fn show(s: &State) {
     rows.push(row(
         Band::Header { column: button_at, width: button_width, lit: s.menu.restart.is_some() },
         vec![
-            span(1, "GIMZZY V4", Tone::Heading),
+            span(1, "GIMZZY V4.5", Tone::Heading),
             span(button_at, button, button_tone),
             span(COLUMNS - 9, "settings", Tone::Dim),
         ],

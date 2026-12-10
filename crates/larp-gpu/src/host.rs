@@ -1688,6 +1688,7 @@ fn create() -> windows::core::Result<Host> {
         crate::vendor::at_device(&device);
         // Before Streamline, built-in passes or title pipelines create static samplers.
         crate::pipeline::samplers::prime(&device);
+        crate::cardbusy::start(); // `LARP_CARD_BUSY`: the card's use by the system's count
         crate::streamline::init(&device);
         crate::tdr::log();
         #[cfg(feature = "aftermath")]
@@ -12808,9 +12809,39 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 
 const BUFFERS: u32 = 2;
 
+/// `LARP_SWAP_BUFFERS` (2 to 4; unset: [`BUFFERS`]): the swap chain's back
+/// buffers before the one Skodar adds. After a present on a flip-model swap
+/// chain the queue does not begin what follows until the back buffer the
+/// next present names is off the screen. With two that is the buffer shown
+/// now, freed only once the present just made reaches the screen: the card
+/// stood idle about 0.34 ms a frame after the present's copy, the most of
+/// any one place (`LARP_CARD_TIMES=all`, 8 Dec 2026, "a list the queue had
+/// and not begun, after layer: the present's copy"). With three it is the
+/// buffer shown before that, already freed. Back buffers are named by
+/// `GetCurrentBackBufferIndex` at each present, so nothing else counts them.
+fn swap_buffers() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let text = std::env::var("LARP_SWAP_BUFFERS").unwrap_or_default();
+        match text.trim() {
+            "" => BUFFERS,
+            t => match t.parse::<u32>() {
+                Ok(n @ 2..=4) => {
+                    tracing::info!("swap chain: {n} back buffers (LARP_SWAP_BUFFERS)");
+                    n
+                }
+                _ => {
+                    tracing::warn!("swap chain: LARP_SWAP_BUFFERS={t} is not 2, 3 or 4; {BUFFERS} back buffers");
+                    BUFFERS
+                }
+            },
+        }
+    })
+}
+
 /// The swap chain's back buffers: one more where Skodar's Streamline presents through it.
 pub(crate) fn swap_chain_buffer_count() -> u32 {
-    crate::dlssfg::swap_chain_buffers(BUFFERS)
+    crate::dlssfg::swap_chain_buffers(swap_buffers())
 }
 
 /// Whether the swap chain was made to present without waiting for the
@@ -13365,11 +13396,9 @@ impl Meter {
         }
         if self.caption.is_none() {
             // The window's own text, read without a message.
-            let mut buffer = vec![0u16; 512];
-            // SAFETY: a window handle and a buffer of that length.
-            let n = unsafe { InternalGetWindowText(hwnd, &mut buffer) };
-            buffer.truncate(n.max(0) as usize);
-            self.caption = Some(buffer);
+            // GIMZZY: our own window text, not the title's.
+            let _ = hwnd;
+            self.caption = Some("Americas | GimzzyLarp".encode_utf16().collect());
         }
         let Some(caption) = &self.caption else { return };
         // GIMZZY: the title's own caption gives way to ours; the figures stay.
@@ -14840,7 +14869,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
-            w!("larp"),
+            w!("Americas | GimzzyLarp"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,

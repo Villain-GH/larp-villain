@@ -1865,6 +1865,14 @@ fn streamline_frame(
         if presented >= 2 {
             STUCK.store(0, Relaxed);
             TRIES.store(0, Relaxed);
+        } else if !in_front() {
+            // Another program's window has the focus: Streamline then shows
+            // one frame a present by itself and generates again with the
+            // focus. Not stuck: nothing is counted and no try is used up, so
+            // the quick tries are whole when the player comes back (a
+            // session had it switched off and on four times behind another
+            // window, and the next try then 900 presents away).
+            STUCK.store(0, Relaxed);
         } else {
             let stuck = STUCK.fetch_add(1, Relaxed) + 1;
             let after = if TRIES.load(Relaxed) < SL_STUCK_TRIES { SL_STUCK_AFTER } else { SL_STUCK_AFTER * 10 };
@@ -1895,6 +1903,18 @@ fn streamline_frame(
         }
     }
     false
+}
+
+/// Whether the foreground window is one of this process's (the title's, the
+/// layer's own): asked only on a present DLSS-G generated nothing for.
+fn in_front() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let mut process = 0;
+    // SAFETY: plain queries; no foreground window gives process 0.
+    unsafe {
+        GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut process));
+        process == windows::Win32::System::Threading::GetCurrentProcessId()
+    }
 }
 
 /// Presents a pair of copies is kept for after Skodar gave it to Streamline.

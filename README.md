@@ -2,17 +2,20 @@
 
 # larp-villain
 
-The full larp build, built on GIMZZY larp 4.0.4 (source from `GimzzyLarpV4.0.4-Src.zip`), with first person, a speedometer (round dial with NOS and fuel or charge bars), the Manual 6 gearbox, mouse and keyboard play, working TV and phone call audio and the water fix, plus fixes for AMD cards. It is the exact tree that was built and played under Proton on AMD (RADV) with the Wine host. Everything below the line is the upstream README.
+The full larp build, built on GIMZZY larp 4.5.1 (source from `GimzzyLarp-v4.5.1.zip`), with first person, a first-person driving camera, a speedometer (round dial with NOS and fuel or charge bars), the Manual 6 gearbox with a clutch, mouse and keyboard play, working TV and phone call audio and the water fix, plus fixes for AMD cards. It is the exact tree that was built and played under Proton on AMD (RADV) with the Wine host. Everything below the line is the upstream README.
 
 ![The speedometer dial with the NOS and fuel bars](docs/speedometer-dial.png)
 
 ## New in this version
 
-- Built on GIMZZY larp 4.0.4 (its source, `GimzzyLarpV4.0.4-Src.zip`), merged with the mods above.
-- First person: the phone-call focus fix. The game pulled its depth of field to about 12 cm with the phone at the face in first person, which blurred the world; it is now kept in focus.
-- First person: View works in a place where the game forces a view (the apartment).
-- GIMZZY 4.0.4's own first-person view (the `first_person` option, F6) is switched off while ours is on.
-- Upscaler `native` now really renders at the output size.
+- Built on GIMZZY larp 4.5.1 (its source, `GimzzyLarp-v4.5.1.zip`), merged with the mods above. First start compiles every shader again (15 to 25 minutes on a fast PC).
+- **First-person driving camera, by Stygia** ([fp-drivecam](https://github.com/reqlay/fp-drivecam), used with Stygia's permission; all the driving updates and fixes are Stygia's): in first person in a vehicle the camera moves with the car. Braking, acceleration, cornering, bumps, impacts and landings move the head, with look-ahead into turns, drift slip, a levelled or leaned horizon on bikes, quads and boats, and G-load and horizon stabilisation in planes and helicopters. Settings in `fp-drivecam.ini` next to `larp.exe`, made on first use and re-read while the game runs; `LARP_FP_DRIVECAM=0` leaves it out.
+- **Manual 6 clutch (new):** in manual, hold **LB** to disengage the drive: the engine revs freely and no torque reaches the wheels. `LARP_MANUAL_CLUTCH=<button>` picks another button, `off` removes it. Manual 6 is jackonick's 2026-12-06 version; it also acts only while you sit in a vehicle now (shift taps were taken on foot beside a parked car).
+- First person: the phone-call focus fix now also covers a call held out on speaker (the phone at 30 to 40 cm). Reading texts is left as the game has it.
+- Lucia's makeup: the glossy plastic face and makeup replacing the skin with Everyday and Evening mirror makeup (LarpCity pull requests 3260 and 3261: compact pixel exports routed to the enabled colour targets, and bounded scalar table reads in the decoration blur). Not yet checked in the game.
+- GIMZZY 4.5.1's own fixes: sun and local-light shadow masks translate exactly on 32-lane GPUs, SSR reflections on water, boats and glass no longer resolve in 4x4 squares, and more (see GIMZZY's `CHANGELOG.md`).
+
+Not changed: in first person the camera is still limited in pitch on the phone, and at an ATM the camera stays in first person. The driving camera, the clutch, the speaker-phone focus and the makeup fixes have not been played yet.
 
 Each mod has a flag, an environment variable of the process that starts `larp.exe`. All the mods are on by default; set the flag to turn one off.
 
@@ -20,12 +23,17 @@ Each mod has a flag, an environment variable of the process that starts `larp.ex
 | --- | --- | --- | --- |
 | First person (View's fourth step) | unset, or `LARP_FIRST_PERSON=1` | `LARP_FIRST_PERSON=0` | on |
 | Speedometer | unset or `LARP_SPEEDOMETER=mph`; `kmh` for km/h | `LARP_SPEEDOMETER=off` | on, mph |
-| Manual 6 gearbox | unset: installed, starts automatic; B+X in game toggles manual; `LARP_MANUAL=1` starts in manual | `LARP_MANUAL=0` (or `off`) removes the hook | on |
+| Manual 6 gearbox (clutch: hold LB in manual) | unset: installed, starts automatic; B+X in game toggles manual; `LARP_MANUAL=1` starts in manual; `LARP_MANUAL_CLUTCH=<button>` moves the clutch | `LARP_MANUAL=0` (or `off`) removes the hook; `LARP_MANUAL_CLUTCH=off` removes only the clutch | on |
+| First-person driving camera (by Stygia) | unset: on once in a vehicle in first person; tune in `fp-drivecam.ini` | `LARP_FP_DRIVECAM=0` | on |
 | Mouse and keyboard (mouse look, WASD, key pictures for the prompts; controls in `KEYBOARD.txt`) | unset, or `LARP_KEYBOARD=1` | `LARP_KEYBOARD=0` | on |
 
 Speedometer options: `LARP_SPEEDOMETER_SCALE=1.3` (size multiplier), `LARP_SPEEDOMETER_LAYOUT=dial|man6` (round dial, or the Manual 6 box), `LARP_SPEEDOMETER_DEMO=1` (show it on foot with made-up values).
 
 Other flags: `LARP_VIEW_HEAP=uncapped` keeps the larger host view heap (the default is the portable 1,000,000 views, which the replacement shaders need on AMD); `LARP_UPSCALER` and `LARP_FRAME_GENERATOR` are the F10 options (the frame generator defaults to `off`).
+
+## Files the release does not carry (Windows)
+
+The DLSS, FSR and NVIDIA Streamline libraries (`bin\dlss`, `bin\fsr`, `bin\streamline`) are NVIDIA's and AMD's, under their own licences, and are not in the zip. Run `get-missing-files.cmd` from the unpacked release (it is in `windows/` here and at the top of the zip): it asks whether you play on an NVIDIA RTX card (DLSS, DLSS frame generation, Streamline: about 120 MB), on an AMD or other card (FSR: about 87 MB), or both, downloads those files into `bin\`, and checks every one against its SHA-256. It can be run again at any time; a file that is already there and right is kept. `get-missing-files.cmd -Only nvidia|amd|all` skips the question and `-From <GIMZZY package folder>` takes the files from a GIMZZY package you already have. The files come from the AvixWinner/larp-winner repository at a fixed commit, which holds GIMZZY's package files byte for byte; if it is ever gone, copy the three folders from a GIMZZY package by hand. Without them the game still starts; the DLSS and FSR options are just not available.
 
 ## Patched vkd3d-proton (Linux, AMD RADV)
 
@@ -76,7 +84,10 @@ Taken from GIMZZY's larp build (GPL-3.0-or-later, see `NOTICE-GIMZZY.txt`, which
 
 ## Credits
 
-Manual 6 gearbox: jackonick, GPL-3.0-or-later. Speedometer and first person: this fork. The rest as below.
+- **First person** (View's fourth step, the apartment fix), the fix for blurry phone calls and the **speedometer**: this fork (Villain-GH).
+- **First-person driving camera**, and all its updates and fixes: **Stygia** ([fp-drivecam](https://github.com/reqlay/fp-drivecam)), reimplemented here with Stygia's permission.
+- **Manual 6 gearbox**, its clutch and the gear and RPM reading the speedometer shows: **jackonick** ([jackonick/Manual-6](https://github.com/jackonick/Manual-6)), GPL-3.0-or-later.
+- The rest as below.
 
 ---
 

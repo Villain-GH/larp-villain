@@ -239,7 +239,22 @@ impl Shader {
                 // output.
                 match &mut done {
                     Ok(t) => {
-                        let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
+                        // A program translated with screen effects left out
+                        // (`shader_cache::postfx_strips`) keeps that translation: its
+                        // replacement was written from the translation with them.
+                        let stripped = !without
+                            && crate::shader_cache::postfx_strips(&self.container.get(crate::memman::Kind::Container)).any()
+                            && crate::shader_replace::has(&self.hash, self.stage);
+                        if stripped {
+                            tracing::info!(
+                                stage = self.stage,
+                                hash = %self.hash,
+                                "shader replacement not used: screen effects are left out of this program, \
+                                 its replacement has them; the translation without them is used"
+                            );
+                        }
+                        let applied =
+                            if stripped { None } else { crate::shader_replace::apply(&self.hash, self.stage, &mut t.host) };
                         t.replaced = applied.is_some();
                         if without && applied.is_none() {
                             done = Err("it does not translate, and its replacement was refused".to_owned());
@@ -1034,6 +1049,8 @@ static FUNCTIONS: Table<24> = {
 
 mod blobs;
 mod created;
+/// `LARP_DRIVER_FILL`: the driver's cache filled with what the warm passes over.
+mod fill;
 pub(crate) mod host;
 mod make;
 
