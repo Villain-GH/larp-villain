@@ -37,7 +37,7 @@ Other flags: `LARP_VIEW_HEAP=uncapped` keeps the larger host view heap (the defa
 
 ## Where the Windows release saves
 
-Saves and settings: `%APPDATA%\GimzzyLarp\data` (usually `C:\Users\<you>\AppData\Roaming\GimzzyLarp\data`), the folder GIMZZY's package uses, so the two share them and the saves survive moving or deleting the release folder. A `data` folder beside `bin\` from v0.5.0 or earlier is copied there the first time, only if `%APPDATA%\GimzzyLarp\data` does not exist yet; it is left where it is. If it exists already (GIMZZY's package was run), copy `data\7952987A\saves` and `storage` over by hand. The shader cache and `logs\play.log` stay in the release folder.
+Saves and settings: `%APPDATA%\GimzzyLarp\data` (usually `C:\Users\<you>\AppData\Roaming\GimzzyLarp\data`), the folder GIMZZY's package uses, so the two share them and the saves survive moving or deleting the release folder. A `data` folder beside `bin\` from v0.5.0 or earlier is copied there the first time, only if `%APPDATA%\GimzzyLarp\data` does not exist yet; it is left where it is. If it exists already (GIMZZY's package was run), copy `data\7952987A\saves` and `storage` over by hand. `configure.cmd` asks for the game's folder (type it, paste it, or drag the folder or the game's exe into the window) and then where the shader cache goes (it grows to several GB; this folder, or another drive). The choice is kept in `%APPDATA%\GimzzyLarp\cache-dir.txt`, as in GIMZZY's package, and `change-cache.cmd` asks again. Both come from GIMZZY's package. `logs\play.log` stays in the release folder.
 
 ## Files the release does not carry (Windows)
 

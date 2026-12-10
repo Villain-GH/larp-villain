@@ -3,13 +3,54 @@
 # -Intro, which keeps the game's intro video.
 #
 # The game's folder is read from game-dir.txt (configure.cmd writes it), the frame-rate cap and the
-# stream budget from options.ini, both in the package's folder, at each launch. The shader cache and the log
-# stay there too: cache\, logs\play.log (written anew at each launch). The game's saves and settings are in
+# stream budget from options.ini, both in the package's folder, at each launch. The log stays there too:
+# logs\play.log (written anew at each launch). The shader cache goes where configure.cmd asked (kept in
+# %APPDATA%\GimzzyLarp\cache-dir.txt, as in GIMZZY's package; change-cache.cmd asks again). The game's saves and settings are in
 # %APPDATA%\GimzzyLarp\data, the folder GIMZZY's package uses, so both share them.
-param([switch]$Intro, [switch]$SeriesS)
+param([switch]$Intro, [switch]$SeriesS, [switch]$ChooseCache)
 $ErrorActionPreference = 'Stop'
 $bin = $PSScriptRoot
 $here = Split-Path -Parent $bin
+
+# GIMZZY: where the shader cache goes. Asked before it is first built, and kept in
+# %APPDATA%\GimzzyLarp\cache-dir.txt; change-cache.cmd asks again.
+$pick = Join-Path $env:APPDATA 'GimzzyLarp\cache-dir.txt'
+$local = Join-Path $here 'cache'
+$cache = $null
+if (-not $ChooseCache -and (Test-Path -LiteralPath $pick)) {
+    $saved = "$(Get-Content -LiteralPath $pick -Encoding UTF8 -TotalCount 1)".Trim()
+    if ($saved -eq 'default') { $cache = $local }
+    elseif ($saved -and (Test-Path -LiteralPath (Split-Path -Qualifier $saved))) { $cache = $saved }
+    else { Write-Host "shader cache: the saved folder '$saved' is not there" -ForegroundColor Yellow }
+}
+if (-not $cache) {
+    Write-Host ''
+    Write-Host 'Where should the shader cache go? It grows to several GB.' -ForegroundColor Cyan
+    Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Free } | ForEach-Object { Write-Host ("  {0}:  {1:N0} GB free" -f $_.Name, ($_.Free / 1GB)) }
+    Write-Host "  1. This game folder ($local)"
+    Write-Host '  2. Another drive or folder'
+    do { $n = "$(Read-Host 'Number (Enter = 1)')".Trim() } until ($n -in '', '1', '2')
+    if ($n -eq '2') {
+        do {
+            $to = "$(Read-Host 'Folder, as D:\LarpCache (Enter = cancel)')".Trim().Trim('"')
+            $ok = $to -eq '' -or ($to -match '^[A-Za-z]:\\' -and (Test-Path -LiteralPath $to.Substring(0, 3)))
+            if (-not $ok) { Write-Host 'Type a full path on a drive that exists.' }
+        } until ($ok)
+        if ($to) { $cache = Join-Path $to 'GimzzyLarpCache' }
+    }
+    if (-not $cache) { $cache = $local }
+    # A cache built here before goes along, into an empty folder only.
+    if ($cache -ne $local -and (Test-Path -LiteralPath $local) -and -not $cache.StartsWith("$local\", 'OrdinalIgnoreCase') -and -not (Get-ChildItem -LiteralPath $cache -Force -ErrorAction SilentlyContinue)) {
+        Write-Host "shader cache: moving what is already built to $cache (can take a few minutes)"
+        robocopy $local $cache /E /MOVE /NFL /NDL /NJH /NJS /NP /R:1 /W:1 | Out-Null
+        if ($LASTEXITCODE -ge 8) { throw "moving the shader cache failed (robocopy $LASTEXITCODE): it is partly in $local and partly in $cache" }
+    }
+    New-Item -ItemType Directory -Force (Split-Path -Parent $pick), $cache | Out-Null
+    Set-Content -LiteralPath $pick -Encoding UTF8 -Value $(if ($cache -eq $local) { 'default' } else { $cache })
+}
+Write-Host "shader cache: $cache"
+if ($ChooseCache) { exit 0 }
+
 
 $gameFile = Join-Path $here 'game-dir.txt'
 if (-not (Test-Path $gameFile)) { throw 'no game-dir.txt: run configure.cmd first' }
@@ -38,7 +79,7 @@ if ($opt['stream_budget'] -notmatch '^(default|[1-9][0-9]{0,6})$') {
 
 # Only these switches: none taken over from the shell this is started in.
 Get-ChildItem env:LARP_* | ForEach-Object { Remove-Item "env:$($_.Name)" }
-$env:LARP_CACHE_DIR = Join-Path $here 'cache'
+$env:LARP_CACHE_DIR = $cache
 # Saves and settings: %APPDATA%\GimzzyLarp\data, as in GIMZZY's package. A data folder from an earlier
 # version beside this script's folder is copied there the first time (only if the folder is not there yet),
 # and left where it is.
