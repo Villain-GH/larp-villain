@@ -1,4 +1,3 @@
-// GIMZZY - modified build, 2026-12-05. SPDX-License-Identifier: GPL-3.0-or-later
 //! `larp`: the command-line front end.
 //!
 //! Every command reads the user's own files and writes only to stdout or to
@@ -7,31 +6,46 @@
 mod agility;
 mod census;
 mod copyback;
-mod defaults;
-mod display_mode;
 mod effects;
 mod heap_events;
 mod hooks;
 mod inspect;
 mod mips;
+mod mods;
 mod pieces;
 mod run;
 mod shader;
 mod subrender;
-mod subrender_order;
 mod translate;
-mod weather;
 
 use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
+/// The process's allocator: mimalloc v3 (3.3.2), whose per-thread heaps
+/// keep the translation workers and the recording threads from queueing on
+/// the system heap's locks. Only Rust's global allocator goes through
+/// mimalloc; the title's CRT `malloc`, `XMemVirtualAlloc`, D3D12 and the
+/// driver keep the system's heaps and `VirtualAlloc`.
+#[cfg(not(feature = "diagnostics"))]
+#[global_allocator]
+static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[cfg(feature = "diagnostics")]
+#[global_allocator]
+static HEAP: larp_gpu::Counting<mimalloc::MiMalloc> = larp_gpu::Counting(mimalloc::MiMalloc);
+
+/// The build's identity (`build.rs` `build_id`), kept in the executable as
+/// `VODKA-BUILD-ID:<id>;` for the release script to check and logged at start.
+#[used]
+static BUILD_ID: &str = concat!("VODKA-BUILD-ID:", env!("VODKA_BUILD_ID"), ";");
+
 #[derive(Parser)]
 #[command(
-    name = "larp",
+    name = "vodka",
     version,
-    about = "Run an Xbox Series title natively on Windows"
+    about = "VODKA — Run an Xbox Series title natively on Windows"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -98,6 +112,17 @@ enum Command {
         #[arg(long)]
         jobs: Option<usize>,
     },
+    /// Pre-warm the gameplay disk shader cache (`LARP_CACHE_DIR/shaders`)
+    /// using the exact same host device limits and cache key as `larp run`.
+    PrepareShaders {
+        paths: Vec<PathBuf>,
+        /// Also warm host D3D12 pipelines for each translated shader.
+        #[arg(long)]
+        pipelines: bool,
+        /// Worker threads (default: every logical core).
+        #[arg(long)]
+        jobs: Option<usize>,
+    },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
@@ -113,10 +138,10 @@ enum Command {
         /// The console model the title sees (device type, memory).
         #[arg(long, value_enum, default_value_t = Console::SeriesX)]
         console: Console,
-        /// The title's budget for streamed memory (texture levels and
-        /// geometry) in MB, in place of the one it sets for the console it
-        /// sees: for a card with less memory than that console. Lower
-        /// only; the title drops levels to fit.
+        /// Target in MB for lowering texture and geometry category budgets,
+        /// relative to the console's streaming pool. The native total pool
+        /// stays available for required loads. The title drops levels to fit
+        /// the category targets.
         #[arg(long, value_name = "MB")]
         stream_budget: Option<u64>,
         /// The budget of the card's memory the layer goes by, in MB, in
@@ -151,23 +176,9 @@ enum Console {
 }
 
 fn main() -> Result<()> {
-    // First, while no thread of ours exists and before anything reads a
-    // `LARP_` switch: the proven set's defaults for `run` (`defaults.rs`).
-    let defaulted = defaults::apply();
     larp_core::logging::init();
-    defaults::say(&defaulted);
-    // Every panic goes into the log with where it happened and the calls that led there.
-    let default_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |panic| {
-        tracing::error!("panic: {panic}\n{}", std::backtrace::Backtrace::force_capture());
-        default_hook(panic);
-    }));
-    tracing::info!(
-        version = env!("CARGO_PKG_VERSION"),
-        args = ?std::env::args().skip(1).collect::<Vec<_>>(),
-        switches = ?std::env::vars().filter(|(k, _)| k.starts_with("LARP_")).collect::<Vec<_>>(),
-        "start: GIMZZY build"
-    );
+    // Logs the whole marker so link-time optimisation cannot drop its text.
+    tracing::info!(build = std::hint::black_box(BUILD_ID), "vodka build");
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
     let cli = Cli::parse();
@@ -197,11 +208,16 @@ fn main() -> Result<()> {
         } => {
             // `LARP_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
             // there, with the end of the title's slots that follows from it.
-            if let Some(n) = view_limit_from_env(std::env::var("LARP_VIEW_LIMIT").ok().as_deref()) {
+            if let Some(n) = std::env::var("LARP_VIEW_LIMIT").ok().and_then(|v| v.parse().ok()) {
                 larp_hle::translate_as_host(n);
             }
             translate::run(paths, validate, pipelines, list, jobs)
         }
+        Command::PrepareShaders {
+            paths,
+            pipelines,
+            jobs,
+        } => translate::prepare_shaders(paths, pipelines, jobs),
         Command::Run {
             exe,
             unimplemented,
@@ -211,7 +227,14 @@ fn main() -> Result<()> {
             stream_budget,
             card_budget,
             title_args,
-        } => run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args),
+        } => {
+            // Mods load before the title is mapped and started, as LarpCity's do.
+            if execute {
+                mods::start_ultrawide(exe.parent());
+                mods::load_mods();
+            }
+            run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args)
+        }
         Command::Config => show_config(),
         Command::Nvprofile => std::process::exit(larp_hle::nvprofile::command()),
     }
@@ -243,28 +266,4 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
     let game = larp_core::Config::load()?.game_dir;
     anyhow::ensure!(game.is_some(), "no paths given and LARP_GAME_DIR is not set");
     Ok(game.into_iter().collect())
-}
-
-/// Parses the diagnostic null-slot override. Trim shell-added whitespace, as other LARP switches do.
-fn view_limit_from_env(value: Option<&str>) -> Option<u32> {
-    value.and_then(|value| value.trim().parse().ok())
-}
-
-#[cfg(test)]
-mod view_limit_tests {
-    use super::view_limit_from_env;
-
-    #[test]
-    fn view_limit_accepts_shell_whitespace() {
-        assert_eq!(view_limit_from_env(Some(" 1024 ")), Some(1024));
-        assert_eq!(view_limit_from_env(Some("1024 ")), Some(1024));
-        assert_eq!(view_limit_from_env(Some("\t1024\n")), Some(1024));
-    }
-
-    #[test]
-    fn view_limit_ignores_missing_or_invalid_values() {
-        for value in [None, Some(""), Some("   "), Some("abc"), Some("4294967296")] {
-            assert_eq!(view_limit_from_env(value), None, "{value:?}");
-        }
-    }
 }

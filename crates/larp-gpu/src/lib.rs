@@ -17,9 +17,6 @@
 
 mod submitzones;
 mod speedometer;
-pub mod memory_saver;
-pub mod mfg_unlock;
-pub mod mfg_unlocker;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
@@ -28,6 +25,7 @@ mod askwhy;
 mod texheap;
 mod barriers;
 mod byteviews;
+mod cullfirst;
 pub mod nvprofile;
 mod pix;
 mod made;
@@ -35,21 +33,12 @@ mod heaps;
 mod sparse;
 pub mod cardmem;
 mod hostmem;
-// `LARP_RAM_ACCOUNT=report|walk`, `LARP_DRIVER_CACHE_TRIM=report|1`,
-// `LARP_RAM_KEEP_FREE_MB=report`, `LARP_RAM_TRIM=report|1` (off when unset).
-mod ramacct;
-mod drivercache;
-mod ramkeep;
-// `LARP_MEM=report|verify|1` (+ `LARP_MEM_LINES`, `LARP_MEM_SPILL`): the RAM manager (B2).
-mod memman;
-// `LARP_HEAP_TRACK=report`: the release build's global allocator, counted when on.
-mod heaptrack;
 mod poolheap;
+mod ownedslab;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
 mod passes;
-mod cardbusy;
 pub mod pager;
 pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
@@ -65,10 +54,12 @@ pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
-mod gbuffer;
-mod rrdecode;
+pub mod rr;
+pub(crate) mod mip_bias;
 pub mod ffx;
 pub mod fsr;
+pub mod xess;
+pub mod xefg;
 mod fsrfg;
 pub mod capture;
 pub mod console;
@@ -79,65 +70,42 @@ mod constcheck;
 pub mod passrec;
 #[cfg(feature = "diagnostics")]
 mod copystat;
+/// The diagnostics build's counting allocator, for the binary to wrap its
+/// own in.
+#[cfg(feature = "diagnostics")]
+pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
 mod draw;
-/// Set when the first slow descriptor pass ran: the heavy scene began (read by dstorage's
-/// prefetch list, larpcity/larp#2582).
-pub static HEAVY_SCENE_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+mod drivercache;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
+pub mod hdr;
 mod finals;
 pub mod cardzones;
-mod busacct;
-/// `LARP_AUDIO_REPORT=gaps` (`larp-hle` audio): audio gap columns at the end of frames.csv.
-pub mod audiocsv;
-// `LARP_HOST_STALL=report`: host create and release calls timed.
-mod hoststall;
-// `LARP_COPY_SLABS=report|verify|1`, `LARP_ONE_MAKER=report|1`: small host
-// copies from standing heaps; one maker per new copy.
-mod copyslab;
 mod fillclose;
 mod formatviews;
 mod halves;
-pub mod hdr;
 mod host;
 mod indirect;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
-mod meshreport;
 pub mod object;
 pub mod overlay;
 pub mod pipeline;
-mod postfx;
-mod skodar;
-mod hostcaps;
-mod tdr;
-pub mod vendor;
 mod primitive;
 pub mod query;
 pub mod queue;
 mod queues;
-/// `LARP_COMPUTE_LIST_GATE`: the gate and classifier of compute-type host lists.
-mod computegate;
 pub mod reflex;
 pub mod streamline;
 pub mod regions;
-/// `LARP_RENDER_LOCKS=report`: copy-queue runs, the view table's lock, the release lock.
-mod renderlocks;
-/// `LARP_VIEW_STRIPES`, `LARP_OPT_VIEW_MIRROR`, `LARP_OPT_RELEASE_HELD` (ported; off when unset).
-mod renderopt;
-/// `LARP_VIEW_HOLD=report`, `LARP_TEX_BEFORE_LOCK=report|1`: the view lock's holds, textures made before it (off when unset).
-mod viewhold;
-/// `LARP_BUFFER_AHEAD=report|1`: buffer host copies made by a worker at the title's view write (off when unset).
-mod bufahead;
-/// `LARP_FAST_HEAP_TABLES`, `LARP_RT_FAST_TRACE`: small render-side fast paths (ported).
-mod renderfast;
 pub mod resource;
 pub mod root;
 pub mod rootsize;
+mod renderopt;
 mod rt;
 mod sampler;
 pub mod shader_cache;
@@ -159,13 +127,8 @@ mod pickwatch;
 mod texlevels;
 mod texture;
 mod titleviews;
-pub mod titlewatch;
-pub mod planes;
-/// The title's culling chain waits for its pipelines (`LARP_CULL_FIRST`, DILIH's port).
-mod cullfirst;
+mod planes;
 mod stall;
-mod submitphases;
-pub mod stallstacks;
 pub mod streamed;
 pub mod tablefill;
 mod vmcalls;
@@ -175,15 +138,12 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
-pub use host::{alt_enter, ask_fullscreen, cursor_free, on_every_report, on_failure, on_frame_thread, on_report, on_window_input, window_input};
+pub use host::{
+    alt_enter, ask_display_mode, display_mode_status, on_every_report, on_failure, on_frame_thread,
+    on_report, on_window_input, window_input,
+};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
-pub use ramacct::title_default as ram_title_default;
-pub use stall::{exit_summaries, exit_summary_from, our_wait_open};
-/// Draws run on the host so far (the moving benchmark's "world reached" test).
-pub fn draws_so_far() -> u64 {
-    draw::drawn()
-}
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,
 /// timed with our own memory-map calls in diagnostics builds.
@@ -250,10 +210,11 @@ pub use watch::{
     title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
 };
 
-/// A switch that is on unless its variable is `0` (the DILIH ports' `LARP_*`
-/// switches, on by default).
-pub(crate) fn switch_on(name: &str) -> bool {
-    std::env::var(name).map_or(true, |v| v.trim() != "0")
+fn enabled_by_default(name: &str) -> bool {
+    !std::env::var(name).is_ok_and(|value| {
+        let value = value.trim();
+        value == "0" || value.eq_ignore_ascii_case("off")
+    })
 }
 
 static TITLE_IMAGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

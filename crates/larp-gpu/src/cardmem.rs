@@ -46,11 +46,6 @@ use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
 
-/// `LARP_CARD_FRAME_MS=report`: the card's time per game frame.
-pub(crate) mod frametime;
-
-/// `LARP_PLACE_LINE=report|<percent>`, `LARP_PLACE_MOVE=1`: the copies
-/// [`may_place`] leaves in the PC's memory, the line itself, and moves.
 pub(crate) mod placeline;
 
 /// What may be done with a pool's memory when the use nears the target
@@ -132,133 +127,8 @@ impl Figures {
     /// textures of the next frames take with no heap made. A sixteenth of
     /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`].
     pub(crate) fn reserve(&self) -> u64 {
-        match reserve_switch() {
-            Some(ReserveSwitch::Bytes(b)) => b,
-            _ => self.default_reserve(),
-        }
-    }
-
-    /// Today's reserve (`LARP_CARD_RESERVE_MB` unset).
-    fn default_reserve(&self) -> u64 {
         (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
     }
-}
-
-// ---------------------------------------------------------------------------
-// `LARP_CARD_RESERVE_MB=report|<n>`: the room the budget holds back.
-//
-// Unset (or `0`, `off`): today's reserve. `report`: an INFO line every 5 s
-// and at exit with what the target margin (budget less target) and the
-// reserve (the texture heaps' free space asked for near the target,
-// `crate::mips` `Store::trim`) hold now, the heaps made past the target,
-// refused textures and looks with the use over the budget. `<n>` (MB, 1 to
-// 4096): the same, and the reserve is n MB in place of a sixteenth of the
-// budget (no clamp). Must be zero: textures refused
-// (`crate::texheap::REFUSED`), looks with the use over the budget.
-
-#[derive(Clone, Copy)]
-enum ReserveSwitch {
-    Report,
-    Bytes(u64),
-}
-
-/// The switch, read once; with it set the report starts then.
-fn reserve_switch() -> Option<ReserveSwitch> {
-    static SET: std::sync::OnceLock<Option<ReserveSwitch>> = std::sync::OnceLock::new();
-    *SET.get_or_init(|| {
-        let v = std::env::var("LARP_CARD_RESERVE_MB").unwrap_or_default().trim().to_ascii_lowercase();
-        let mode = match v.as_str() {
-            "" | "0" | "off" => return None,
-            "report" => ReserveSwitch::Report,
-            n => match n.parse::<u64>() {
-                Ok(mb) if (1..=4096).contains(&mb) => ReserveSwitch::Bytes(mb << 20),
-                _ => {
-                    tracing::warn!("LARP_CARD_RESERVE_MB: {v:?} is not report or 1-4096 MB; off");
-                    return None;
-                }
-            },
-        };
-        tracing::info!(
-            "LARP_CARD_RESERVE_MB={v}: {}; an INFO line every 5 s and at exit",
-            match mode {
-                ReserveSwitch::Report => "report only".to_owned(),
-                ReserveSwitch::Bytes(b) => format!("the texture heaps' reserve near the target is {} MB", b >> 20),
-            }
-        );
-        crate::stall::on_exit(|| reserve_line(true));
-        let spawned = std::thread::Builder::new().name("larp-reserve-report".into()).spawn(|| {
-            loop {
-                std::thread::sleep(Duration::from_secs(5));
-                reserve_line(false);
-            }
-        });
-        if let Err(e) = spawned {
-            tracing::warn!(error = %e, "LARP_CARD_RESERVE_MB: the report thread was not started (line at exit only)");
-        }
-        Some(mode)
-    })
-}
-
-/// Looks at the system with the use over the budget (not the target), and
-/// the most it was over, bytes; since the start.
-static OVER_BUDGET: AtomicU64 = AtomicU64::new(0);
-static OVER_BUDGET_MOST: AtomicU64 = AtomicU64::new(0);
-
-/// The reserve's line.
-fn reserve_line(exit: bool) {
-    static LAST: Mutex<[u64; 4]> = Mutex::new([0; 4]);
-    let Some(mode) = reserve_switch() else { return };
-    let mb = |b: u64| b >> 20;
-    let now = [
-        crate::texheap::PAST_TARGET_ALL.load(Relaxed),
-        crate::texheap::REFUSED.load(Relaxed),
-        OVER_BUDGET.load(Relaxed),
-        crate::texheap::blocks().map_or(0, |[blocks, ..]| blocks),
-    ];
-    let before = {
-        let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let before = if exit { [0, 0, 0, 0] } else { *last };
-        *last = now;
-        before
-    };
-    let Some(f) = figures() else {
-        tracing::info!("card reserve (LARP_CARD_RESERVE_MB): the system reports no figures");
-        return;
-    };
-    let [heaps, taken] = crate::texheap::bytes().unwrap_or_default();
-    let free = heaps.saturating_sub(taken);
-    let asked = (f.used + f.reserve()).saturating_sub(f.target());
-    tracing::info!(
-        "card reserve (LARP_CARD_RESERVE_MB={}){}: budget {} (the system's {}), in use {}, target {}; the margin \
-         (budget less target) {} MB, of it unused now {} MB; the reserve {} MB (today's would be {} MB), the texture \
-         heaps {} MB with {} MB free ({} MB of it the reserve, {} MB asked free now: use + reserve - target); pool heaps \
-         {} ({:+} since the last line), textures placed in a heap made past the target {}; must be zero: textures \
-         refused {}, looks with the use over the budget {} (most over {} MB, since the start {})",
-        match mode {
-            ReserveSwitch::Report => "report".to_owned(),
-            ReserveSwitch::Bytes(b) => mb(b).to_string(),
-        },
-        if exit { " at exit, counts since the start" } else { "" },
-        mb(f.budget),
-        mb(f.system),
-        mb(f.used),
-        mb(f.target()),
-        mb(f.budget.saturating_sub(f.target())),
-        mb(f.budget.saturating_sub(f.used.max(f.target()))),
-        mb(f.reserve()),
-        mb(f.default_reserve()),
-        mb(heaps),
-        mb(free),
-        mb(free.min(f.reserve())),
-        mb(asked),
-        now[3],
-        now[3] as i64 - before[3] as i64,
-        now[0] - before[0],
-        now[1] - before[1],
-        now[2] - before[2],
-        mb(OVER_BUDGET_MOST.load(Relaxed)),
-        now[2],
-    );
 }
 
 /// The least margin between the budget and the target.
@@ -277,18 +147,24 @@ struct Look {
     at: Option<Instant>,
     figures: Option<Figures>,
     heaps: u64,
+    placed: u64,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
+static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, placed: 0 });
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
 /// (and after [`HELD`] where none begins). `None`: the system reports none.
 fn look() -> (Option<Figures>, u64) {
-    let frame = crate::frame::current();
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    refresh_look(&mut l);
+    (l.figures, l.heaps)
+}
+
+fn refresh_look(l: &mut Look) {
+    let frame = crate::frame::current();
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
-        return (l.figures, l.heaps);
+        return;
     }
     let asked = ASKED.load(Relaxed);
     l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
@@ -297,29 +173,12 @@ fn look() -> (Option<Figures>, u64) {
         used,
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
-    PLACED_SINCE.store(0, Relaxed);
+    l.placed = 0;
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
-    // `LARP_CARD_RESERVE_MB`: the use over the budget itself (a must-be-zero).
-    if let Some(f) = l.figures
-        && f.used > f.budget
-        && reserve_switch().is_some()
-    {
-        OVER_BUDGET.fetch_add(1, Relaxed);
-        OVER_BUDGET_MOST.fetch_max(f.used - f.budget, Relaxed);
-    }
-    // `LARP_STREAM_FOLLOW`: the title's streaming budgets follow these figures.
-    if let Some(f) = &l.figures {
-        crate::pager::follow(f.budget, f.target(), f.used);
-    }
-    // `LARP_PLACE_LINE`: the same must-be-zero, counted apart.
-    if let Some(f) = &l.figures {
-        placeline::looked(f);
-    }
-    (l.figures, l.heaps)
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
@@ -387,32 +246,39 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// before its textures and targets are on the card: the fifth is theirs.
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
-/// `LARP_PLACE_LINE=<percent>` names another share ([`placeline::line_for`];
-/// unset it is the four fifths).
 pub(crate) fn may_place(bytes: u64) -> bool {
-    let Some(f) = figures() else { return true };
-    // Checked and counted in one step: two threads cannot both take the last of the room
-    // (larp-amd PR 727, TibixDev).
-    let line = placeline::line_for(f.budget);
-    PLACED_SINCE
-        .fetch_update(Relaxed, Relaxed, |since| (f.used + since + bytes <= line).then_some(since + bytes))
-        .is_ok()
+    let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    refresh_look(&mut look);
+    let Some(f) = look.figures else { return true };
+    if bytes > placement_room_since(f, look.placed) {
+        return false;
+    }
+    look.placed += bytes;
+    true
+}
+
+fn placement_room_since(f: Figures, placed: u64) -> u64 {
+    (f.budget / 10 * 8).saturating_sub(f.used.saturating_add(placed))
+}
+
+fn placement_room() -> u64 {
+    let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    refresh_look(&mut look);
+    look.figures.map_or(0, |f| placement_room_since(f, look.placed))
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
 /// title's resources share pages (`crate::poolheap`): on a card whose
 /// budget is under [`SHARE_UNDER`]. Sharing saves memory and nothing else,
 /// so a card with room keeps a host copy of its own for each resource.
-/// `LARP_ALIAS_SHARE=1` or `0` says it for the run, whatever the card;
-/// `report` and `verify` share nothing (the layout is still made, without
-/// heaps, and counted or checked: `crate::poolheap`); `textures` shares the
-/// textures' host copies only ([`alias_mode`]).
+/// `LARP_ALIAS_SHARE=1` or `0` says it for the run, whatever the card.
 pub(crate) fn share_pool() -> bool {
-    static ASKED: std::sync::LazyLock<Option<bool>> = std::sync::LazyLock::new(|| match alias_mode() {
-        AliasMode::On | AliasMode::Textures => Some(true),
-        AliasMode::Off | AliasMode::Report | AliasMode::Verify => Some(false),
-        AliasMode::Auto => None,
-    });
+    static ASKED: std::sync::LazyLock<Option<bool>> =
+        std::sync::LazyLock::new(|| match std::env::var("LARP_ALIAS_SHARE").as_deref() {
+            Ok("1") => Some(true),
+            Ok("0") => Some(false),
+            _ => None,
+        });
     // By the first figures there are, and then for the run: the budget
     // moves while the title runs, and a pool laid out is not taken apart.
     static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -422,52 +288,15 @@ pub(crate) fn share_pool() -> bool {
     })
 }
 
-/// What `LARP_ALIAS_SHARE` asks for (6 Dec 2026).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum AliasMode {
-    /// Unset (or a value none of these): by the budget ([`SHARE_UNDER`]).
-    Auto,
-    /// `1`: shared, whatever the card (as before).
-    On,
-    /// `0`: not shared.
-    Off,
-    /// `report`: not shared; the layout made without heaps and its MB by
-    /// class counted (`crate::poolheap::line`).
-    Report,
-    /// `verify`: as `report`, and every page-sharing pair of the layout
-    /// checked against the title's barriers in submission order
-    /// (`crate::poolheap`, must-be-zero counters).
-    Verify,
-    /// `textures`: the textures' host copies shared; buffers keep memory of
-    /// their own (zeroed). The checks of `verify` run on the texture pairs.
-    Textures,
-}
-
-/// [`AliasMode`] for the run.
-pub(crate) fn alias_mode() -> AliasMode {
-    static MODE: std::sync::LazyLock<AliasMode> = std::sync::LazyLock::new(|| {
-        let mode = match std::env::var("LARP_ALIAS_SHARE").as_deref() {
-            Ok("1") => AliasMode::On,
-            Ok("0") => AliasMode::Off,
-            Ok("report") => AliasMode::Report,
-            Ok("verify") => AliasMode::Verify,
-            Ok("textures") => AliasMode::Textures,
-            _ => AliasMode::Auto,
-        };
-        if matches!(mode, AliasMode::Report | AliasMode::Verify | AliasMode::Textures) {
-            tracing::info!(
-                ?mode,
-                "alias pool (LARP_ALIAS_SHARE): {}; a line every 20 s once a layout is made",
-                match mode {
-                    AliasMode::Report => "report: nothing shared, the layout made without heaps and counted by class",
-                    AliasMode::Verify => "verify: nothing shared, every page-sharing pair checked against the title's barriers",
-                    _ => "textures: textures' host copies shared, buffers on their own; the pairs checked",
-                }
-            );
-        }
-        mode
-    });
-    *MODE
+/// Whether the card's budget is under [`SHARE_UNDER`] (e.g. 8 GB GPUs),
+/// independent of `LARP_ALIAS_SHARE`: used to pick smaller streamed-texture
+/// pool blocks to curb heap slack and WDDM paging near the VRAM budget.
+pub(crate) fn tight_budget() -> bool {
+    static TIGHT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    match TIGHT.get() {
+        Some(&tight) => tight,
+        None => figures().is_some_and(|f| *TIGHT.get_or_init(|| f.budget < SHARE_UNDER)),
+    }
 }
 
 /// The budget under which the alias pool's host copies share memory
@@ -475,14 +304,6 @@ pub(crate) fn alias_mode() -> AliasMode {
 /// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
 /// size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
-
-/// The bytes [`may_place`] allowed since the last look at the system.
-static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
-
-/// [`PLACED_SINCE`] now.
-pub(crate) fn placed_since() -> u64 {
-    PLACED_SINCE.load(Relaxed)
-}
 
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;
@@ -532,8 +353,8 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let classes = CLASSES.iter().map(|&(class, name)| format!("{name} {}", mb(by[class as usize]))).collect::<Vec<_>>().join(", ");
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
         format!(
-            "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
-            mb(crate::texheap::BLOCK),
+            "; the streamed textures' heaps: {blocks} blocks ({} MB pooled), {} MB in heaps of one texture",
+            mb(pooled),
             mb(all.saturating_sub(pooled))
         )
     });

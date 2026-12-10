@@ -1,4 +1,3 @@
-// GIMZZY - modified build, 2026-12-05
 //! The title's graphics settings the layer offers the player (the
 //! settings file and the menu over the game, `larp_hle::settings`):
 //! where each lies in the title's settings block, its type, the values
@@ -40,48 +39,40 @@ pub enum Target {
     /// The upscaled picture's sharpening (`larp_gpu::sharpen`): 0 off
     /// to 1.
     Sharpening,
-    /// The title's first-person view.
-    FirstPerson,
-    /// Live exposure brightness offset in EV (`larp_gpu::planes`): -2.0 to +2.0.
-    Exposure,
-    HdrPaperWhite,
+    /// Which sharpening filter runs on DLSS output (`larp_gpu::sharpen`):
+    /// 0 AMD RCAS (default), 1 AMD CAS.
+    Sharpener,
+    /// DLSS Ray Reconstruction: 0 off, 1 on.
+    RayReconstruction,
     /// The pictures frame generation makes to each of the title's frames
     /// (`larp_gpu::dlssfg`): 0 none, 1 to 3.
     FrameGeneration,
     /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR.
     FrameGenerator,
-    /// GIMZZY: the title's ray-traced shadows and lighting: 0 off, 1 reduced (shadows off), 2 full.
-    RayTracing,
-    /// GIMZZY: every quality setting of the title at its highest: 0 default, 1 ultra.
-    Graphics,
-    /// GIMZZY: borderless fullscreen window.
-    Fullscreen,
-    /// GIMZZY: DLSS multi frame generation unlock on RTX 40.
-    MfgUnlock,
-    /// GIMZZY: load bin/mfg/MFGUnlocker.dll.
-    MfgUnlocker,
-    /// GIMZZY: lone bright or dark pixels cleaned from the picture (`larp_gpu::planes`): 0 off, 1 on.
-    Speckle,
-    /// The panels' background (0) or colour (1).
-    Theme(u8),
-    /// Most megabytes of old textures kept on the card (0: no cap).
-    TextureCache,
-    /// GIMZZY: release unused system memory sooner: 0 auto, 1 off, 2 on.
-    MemorySaver,
-    /// GIMZZY: keyboard key caps in place of the gamepad button pictures (0 off, 1 on).
-    KeyIcons,
-    /// GIMZZY: the driving camera's re-centring: 0 title's own, 1 auto, 2 off.
-    VehicleCamera,
-    /// GIMZZY: a `LARP_*` switch set for this run from the file (read at start): the variable, and
-    /// what each choice (by its number) sets it to.
-    Switch(&'static str, &'static [&'static str], &'static str),
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
+    /// The title's first-person camera: 0 off, 1 on.
+    FirstPerson,
+    /// One of the title's screen effects ([`ScreenEffect`]): 0 left out, 1 kept (the
+    /// title's own look).
+    ScreenEffect(ScreenEffect),
     /// A size, two u32 fields of the title's settings block: the width at
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
     OutputSize { width_at: usize, height_at: usize },
+    /// How the presentation window is shown (`larp_gpu::ask_display_mode`):
+    /// 0 windowed, 1 borderless fullscreen (default; Alt+Enter toggles).
+    DisplayMode,
+    /// HDR10 output (`larp_gpu::hdr::ask_hdr`): 0 off (SDR), 1 on (HDR10).
+    Hdr,
+    /// Composite draw distance scale (`lod_scale`, `grass_lod`, and inverse
+    /// `small_cull_threshold` for `< 100%`) applied dynamically to un-overridden fields.
+    DrawScale,
+    /// Live ambient & scenario pedestrian crowd density multiplier (`larp_hle::population`).
+    CrowdDensity,
+    /// Live road & parked vehicle traffic density multiplier (`larp_hle::population`).
+    TrafficDensity,
 }
 
 impl Target {
@@ -93,27 +84,18 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } => None,
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => Some("performance"),
-            Target::Sharpening => Some("off"),
-            Target::Exposure => Some("0.0 EV"),
-            Target::HdrPaperWhite => Some("Windows SDR white"),
-            Target::Reflex => Some("off; on with frame generation"),
+            Target::Sharpening => Some("0.2"),
+            Target::RayReconstruction => Some("off"),
+            Target::Sharpener => Some("rcas"),
+            Target::Reflex => Some("on"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
-            Target::RayTracing => Some("full"),
-            Target::Graphics => Some("default"),
-            Target::Fullscreen => Some("off"),
-            Target::MfgUnlock => Some("off"),
-            Target::MfgUnlocker => Some("on where bin/mfg/MFGUnlocker.dll is there"),
-            Target::MemorySaver => Some("on"),
-            Target::Speckle => Some("on"),
-            Target::TextureCache => Some("no cap"),
-            Target::Theme(0) => Some("dark"),
-            Target::Theme(_) => Some("magenta"),
-            Target::FirstPerson => Some("off"),
-            Target::KeyIcons => Some("keyboard"),
-            Target::Switch(_, _, shown) => Some(shown),
-            Target::VehicleCamera => Some("auto"),
             Target::TextureDetail => Some("full"),
+            Target::FirstPerson => Some("off"),
+            Target::ScreenEffect(_) => Some("on"),
+            Target::DisplayMode => Some("borderless"),
+            Target::Hdr => Some("off"),
+            Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
         }
     }
 
@@ -121,31 +103,41 @@ impl Target {
     /// of the layer's own options).
     pub const fn in_block(self) -> bool {
         match self {
-            Target::Field { .. } | Target::OutputSize { .. } => true,
+            Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => true,
             Target::UpscalerScale
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
-            | Target::Exposure
-            | Target::HdrPaperWhite
+            | Target::Sharpener
+            | Target::RayReconstruction
             | Target::FrameGeneration
             | Target::FrameGenerator
-            | Target::RayTracing
-            | Target::Graphics
-            | Target::Fullscreen
-            | Target::MfgUnlock
-            | Target::MfgUnlocker
-            | Target::MemorySaver
-            | Target::Speckle
-            | Target::Theme(_)
-            | Target::TextureCache
+            | Target::TextureDetail
             | Target::FirstPerson
-            | Target::KeyIcons
-            | Target::VehicleCamera
-            | Target::Switch(..)
-            | Target::TextureDetail => false,
+            | Target::ScreenEffect(_)
+            | Target::DisplayMode
+            | Target::Hdr
+            | Target::CrowdDensity
+            | Target::TrafficDensity => false,
         }
     }
+}
+
+/// One of the title's screen effects the layer can leave out ([`Target::ScreenEffect`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenEffect {
+    /// Depth of field: the circle of confusion made 0 (`larp_gpu::shader_cache`).
+    DepthOfField,
+    /// The vignette of the final composite (`larp_gpu::shader_cache`).
+    Vignette,
+    /// The darker vignette when aiming or moving fast (`apps/larp` `hooks::aim_vignette`).
+    AimVignette,
+    /// The screen gradient behind the dark screen edges, in the composite and the
+    /// local-exposure grid (`larp_gpu::shader_cache`).
+    DarkEdges,
+    /// Heat-haze shimmer distortion in `PS_EarlyComposite_HeatHaze_*` and
+    /// `CS_*ApplyDiffusionInScattering_HeatHaze` (`larp_gpu::shader_cache`).
+    HeatHaze,
 }
 
 /// A size as one number, a [`Choice`]'s value for [`Target::OutputSize`]:
@@ -189,21 +181,11 @@ pub enum When {
 /// The page of the menu and the section of the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
-    /// GIMZZY: keyboard, controller and driving options.
-    Controls,
-    /// GIMZZY: switches that are off unless turned on here; read at the next start.
-    Extras,
-    /// GIMZZY: odds and ends.
-    Misc,
-    /// GIMZZY: the keys of bindings.ini; no settings of its own.
-    Keybinds,
     /// Fields whose effect was read in the title's code, and the layer's
     /// own option.
     Picture,
     /// Fields the title reads whose effect on this host is not known.
     Untested,
-    /// The layer's own looks.
-    Settings,
 }
 
 /// One value offered: its text in the file and the menu, and the number
@@ -235,12 +217,10 @@ pub struct Setting {
 
 impl Setting {
     /// Whether the option is given at the launch alone, by its environment
-    /// variable: one the title takes only at its start ([`When::Start`]).
-    /// It is in neither the file nor the menu, where a choice would do
-    /// nothing until the game is started again; what starts the game names
-    /// it.
+    /// variable: the output size, which the launcher passes through
+    /// `LARP_RESOLUTION` instead of writing into `settings.ini`.
     pub const fn at_launch(&self) -> bool {
-        matches!(self.when, When::Start(_))
+        matches!(self.target, Target::OutputSize { .. })
     }
 }
 
@@ -261,6 +241,32 @@ const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
+const DRAW_SCALE: &[Choice] = &[
+    c("20%", 0.20),
+    c("30%", 0.30),
+    c("40%", 0.40),
+    c("50%", 0.50),
+    c("60%", 0.60),
+    c("70%", 0.70),
+    c("80%", 0.80),
+    c("90%", 0.90),
+    c("100%", 1.0),
+    c("125%", 1.25),
+    c("150%", 1.50),
+];
+const DENSITY_SCALE: &[Choice] = &[
+    c("0%", 0.0),
+    c("10%", 0.10),
+    c("25%", 0.25),
+    c("40%", 0.40),
+    c("50%", 0.50),
+    c("65%", 0.65),
+    c("75%", 0.75),
+    c("85%", 0.85),
+    c("100%", 1.0),
+    c("125%", 1.25),
+    c("150%", 1.50),
+];
 
 const fn field(at: usize, kind: Kind) -> Target {
     Target::Field { at, kind }
@@ -309,6 +315,26 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_RESOLUTION"),
     },
     Setting {
+        key: "display_mode",
+        page: Page::Picture,
+        label: "Window mode",
+        about: "Borderless: fills the whole monitor with Direct Flip and instant Alt+Tab (default). Windowed: standard movable window with a frame. Alt+Enter toggles while playing.",
+        target: Target::DisplayMode,
+        choices: &[c("borderless", 1.0), c("windowed", 0.0)],
+        when: When::Now,
+        env: Some("LARP_DISPLAY_MODE"),
+    },
+    Setting {
+        key: "hdr",
+        page: Page::Picture,
+        label: "HDR10",
+        about: "HDR10 output (BT.2020 PQ). Requires Windows HDR turned on for your display; falls back cleanly to SDR otherwise.",
+        target: Target::Hdr,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Start("the title queries HDR capability once at startup"),
+        env: Some("LARP_HDR"),
+    },
+    Setting {
         key: "frame_rate",
         page: Page::Picture,
         label: "Frame-rate cap",
@@ -317,7 +343,7 @@ pub const SETTINGS: &[Setting] = &[
         // target interval and the game timer's least step from it at
         // every apply.
         target: field(0x660, Kind::U32),
-        choices: &[c("30", 30.0), c("40", 40.0), c("60", 60.0), c("90", 90.0), c("120", 120.0), c("144", 144.0)],
+        choices: &[c("20", 20.0), c("30", 30.0), c("40", 40.0), c("60", 60.0)],
         when: When::Now,
         env: Some("LARP_FRAME_RATE"),
     },
@@ -325,9 +351,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler",
         page: Page::Picture,
         label: "Upscaler",
-        about: "What upscales the picture: NVIDIA DLSS, or AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1), in place of the title's own, which renders at two thirds of the output size (off). dlss-rr: DLSS Ray Reconstruction (denoises and upscales from the G-buffer's guides; Super Resolution stands in where they or the camera are missing).",
+        about: "What upscales the picture: NVIDIA DLSS, or AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1), in place of the title's own, which renders at two thirds of the output size (off).",
         target: Target::Upscaler,
-        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("dlss-rr", 3.0), c("native", 4.0)],
+        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("xess", 3.0), c("native", 4.0)],
         when: When::Reset,
         env: Some("LARP_UPSCALER"),
     },
@@ -335,9 +361,11 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_mode",
         page: Page::Picture,
         label: "Upscaler mode",
-        about: "Render size while DLSS or FSR upscales, each side as a part of the output's: quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
+        about: "Render size while DLSS or FSR upscales, each side as a part of the output's: native 1.0 (DLAA under DLSS, Native AA under FSR; Series X only, needs the most VRAM), ultra quality 0.77, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
         target: Target::UpscalerScale,
         choices: &[
+            c("native", 1.0),
+            c("ultra quality", 0.77),
             c("quality", 2.0 / 3.0),
             c("balanced", 0.58),
             c("performance", 0.5),
@@ -350,7 +378,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_sharpening",
         page: Page::Picture,
         label: "Upscaler sharpening",
-        about: "Sharpening of the upscaled picture: FSR's own under FSR, NVIDIA Image Scaling's under DLSS, none with the title's own upscaler. The title's own sharpening never runs with an upscaler.",
+        about: "Sharpening strength for the upscaled picture (off to 1.0): runs AMD RCAS or CAS under DLSS, FSR's own RCAS under FSR, none with the title's own upscaler.",
         target: Target::Sharpening,
         choices: &[
             c("off", 0.0),
@@ -369,36 +397,32 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_SHARPENING"),
     },
     Setting {
-        key: "exposure",
+        key: "upscaler_sharpener",
         page: Page::Picture,
-        label: "Exposure (EV)",
-        about: "Live brightness offset in EV for the finished picture (-2.0 to +2.0 EV). Works immediately without restarting.",
-        target: Target::Exposure,
-        choices: &[
-            c("-2.0", -2.0),
-            c("-1.5", -1.5),
-            c("-1.0", -1.0),
-            c("-0.75", -0.75),
-            c("-0.5", -0.5),
-            c("-0.25", -0.25),
-            c("0.0", 0.0),
-            c("+0.25", 0.25),
-            c("+0.5", 0.5),
-            c("+0.75", 0.75),
-            c("+1.0", 1.0),
-            c("+1.5", 1.5),
-            c("+2.0", 2.0),
-        ],
+        label: "DLSS sharpener",
+        about: "Sharpening filter used with DLSS: AMD RCAS (anti-ringing + denoise, default) or AMD CAS (contrast-adaptive micro-contrast). Switches live.",
+        target: Target::Sharpener,
+        choices: &[c("rcas", 0.0), c("cas", 1.0)],
         when: When::Now,
-        env: Some("LARP_EXPOSURE"),
+        env: Some("LARP_SHARPENER"),
+    },
+    Setting {
+        key: "ray_reconstruction",
+        page: Page::Picture,
+        label: "Ray Reconstruction",
+        about: "Use DLSS to denoise ray-traced reflections and shadows. Requires nvngx_dlssd.dll. The title's spatial filters are configured at startup.",
+        target: Target::RayReconstruction,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_RR"),
     },
     Setting {
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
-        about: "Pictures generated between the title's frames: one to five to each (2x to 6x; FSR makes one, DLSS past 2x needs an RTX 50 card and is held to what the driver gives). Needs DLSS or FSR upscaling.",
+        about: "Pictures generated between the title's frames: one, two or three to each (2x to 4x; FSR makes one). Needs DLSS or FSR upscaling.",
         target: Target::FrameGeneration,
-        choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0), c("5x", 4.0), c("6x", 5.0)],
+        choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATION"),
     },
@@ -406,451 +430,11 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation (through NVIDIA Streamline, which shows and paces them; RTX 40 and 50 cards) or AMD FSR's (any card; shown by the layer); or Skodar: DLSS frame generation as the larp-framegen build drives Streamline (RTX 40 and 50; try it if DLSS misbehaves; taken at the next start). Each works with either upscaler.",
+        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation (Streamline; RTX 40/50 or MFG-Unlocker), AMD FSR (any card), or Intel XeSS (any card; libxess_fg.dll + libxell.dll in xess\\ beside vodka.exe; 2x-4x, takes effect on restart).",
         target: Target::FrameGenerator,
-        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("skodar", 3.0), c("off", 4.0)],
+        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("xess", 3.0), c("off", 4.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATOR"),
-    },
-    Setting {
-        key: "ray_tracing",
-        page: Page::Picture,
-        label: "Ray tracing",
-        about: "The title's ray-traced shadows and lighting: full as the console preset has it; reduced turns its ray-traced shadows off; off turns every ray-traced switch off (faster, flatter lighting).",
-        target: Target::RayTracing,
-        choices: &[c("off", 0.0), c("reduced", 1.0), c("full", 2.0)],
-        when: When::Reset,
-        env: Some("LARP_RAY_TRACING"),
-    },
-    Setting {
-        key: "graphics",
-        page: Page::Picture,
-        label: "Graphics",
-        about: "Ultra holds every quality setting of the title that has an ultra level at ultra, and its ray-traced switches on, whatever the Untested page says. Costs frame rate. Performance puts the title's heavy quality settings one level under its own and detail distances at 0.75; low puts them at their lowest and distances at 0.5: for slower cards. A value set on the Untested page wins over these two.",
-        target: Target::Graphics,
-        choices: &[c("default", 0.0), c("ultra", 1.0), c("performance", 2.0), c("low", 3.0)],
-        when: When::Reset,
-        env: Some("LARP_GRAPHICS"),
-    },
-    Setting {
-        key: "fullscreen",
-        page: Page::Picture,
-        label: "Fullscreen",
-        about: "A borderless window over the whole monitor. Alt+Enter also switches the window, without changing this setting.",
-        target: Target::Fullscreen,
-        choices: &[c("off", 0.0), c("on", 1.0)],
-        when: When::Now,
-        env: Some("LARP_FULLSCREEN"),
-    },
-    Setting {
-        key: "mfg_unlocker",
-        page: Page::Picture,
-        label: "MFG Unlocker",
-        about: "Someone else's mod (github.com/dashdogy/MFG-Unlocker, MIT), not included: put its release's MFGUnlocker.dll in bin/mfg. It brings DLSS multi frame generation to RTX 40, DLSS frame generation to RTX 30 and 20, and XeSS multi frame generation to other cards, through Streamline (Frame generator: dlss). Loaded at the start, before the game's device, so a change here takes effect at the next start; its own menu opens with F7. Loaded, the layer's own RTX 40 unlock stands aside. NVIDIA does not support what it does.",
-        target: Target::MfgUnlocker,
-        choices: &[c("off", 0.0), c("on", 1.0)],
-        when: When::Now,
-        env: Some("LARP_MFG_UNLOCKER"),
-    },
-    Setting {
-        key: "dlss_mfg_unlock",
-        page: Page::Picture,
-        label: "DLSS multi frame generation",
-        about: "On an RTX 40 card: lets DLSS frame generation make 3x to 6x, as the MFG Unlocker does (Streamline's maximum and one check of NVIDIA's model changed in memory; nothing changes if their versions do not match). Turning it on takes effect at the next start, as Streamline reads its maximum when it starts; turned off, frame generation stays at 2x for the rest of the run. RTX 40 has no hardware pacing for more than 2x: pacing and latency may be worse. RTX 50 cards have it already.",
-        target: Target::MfgUnlock,
-        choices: &[c("off", 0.0), c("on", 1.0)],
-        when: When::Now,
-        env: Some("LARP_DLSSG_UNLOCK"),
-    },
-    Setting {
-        key: "memory_saver",
-        page: Page::Picture,
-        label: "Memory Saver",
-        about: "Releases unused system memory sooner. Auto turns it on with 32 GB of installed RAM or less.",
-        target: Target::MemorySaver,
-        choices: &[c("auto", 0.0), c("off", 1.0), c("on", 2.0)],
-        when: When::Now,
-        env: Some("LARP_MEMORY_SAVER"),
-    },
-    Setting {
-        key: "speckle_filter",
-        page: Page::Picture,
-        label: "Speckle filter",
-        about: "Cleans lone white or black dots (in dark rooms, reflections, glass) by comparing each pixel with those around it. Costs a little GPU and can remove or soften fine bright detail.",
-        target: Target::Speckle,
-        choices: &[c("off", 0.0), c("on", 1.0)],
-        when: When::Now,
-        env: Some("LARP_SPECKLE_FILTER"),
-    },
-    Setting {
-        key: "vehicle_camera",
-        page: Page::Controls,
-        label: "Driving camera",
-        about: "The camera in a vehicle: auto stays where you put it for 1.5 s after you move the mouse, then centres smoothly; off never re-centres; on is the title's own. Build 1.0.2.1 only.",
-        target: Target::VehicleCamera,
-        choices: &[c("on", 0.0), c("auto", 1.0), c("off", 2.0)],
-        when: When::Now,
-        env: Some("LARP_VEHICLE_AUTO_CENTER"),
-    },
-    Setting {
-        key: "key_icons",
-        page: Page::Controls,
-        label: "Button icons",
-        about: "Which button pictures the game shows: your keys (bindings.ini), PlayStation symbols, or xbox for the game's own Xbox ones. Switching between keyboard and PlayStation takes effect at the next start.",
-        target: Target::KeyIcons,
-        choices: &[c("keyboard", 1.0), c("playstation", 2.0), c("xbox", 0.0)],
-        when: When::Now,
-        env: Some("LARP_KEY_ICONS"),
-    },
-    Setting {
-        key: "ds_triggers",
-        page: Page::Controls,
-        label: "DualSense triggers",
-        about: "The PlayStation version's trigger effects, vehicle notch, light bar and rumble on a DualSense. Takes effect at the next start.",
-        target: Target::Switch("LARP_DS_TRIGGERS", &["0", "1"], "on"),
-        choices: &[c("off", 0.0), c("on", 1.0)],
-        when: When::Now,
-        env: None,
-    },
-    Setting {
-        key: "ds_lightbar",
-        page: Page::Controls,
-        label: "DualSense light bar",
-        about: "The colour of a DualSense light bar. Takes effect at the next start.",
-        target: Target::Switch("LARP_DS_LIGHTBAR", &["ff0090", "0040ff", "ff0000", "00ff40", "ffffff", "off"], "magenta"),
-        choices: &[c("magenta", 0.0), c("blue", 1.0), c("red", 2.0), c("green", 3.0), c("white", 4.0), c("off", 5.0)],
-        when: When::Now,
-        env: None,
-    },
-    Setting {
-        key: "mouse_capture",
-        page: Page::Controls,
-        label: "Mouse capture",
-        about: "Holds the cursor inside the game while you play (F2 also frees it). Takes effect at the next start.",
-        target: Target::Switch("LARP_MOUSE_CAPTURE", &["0", "1"], "on"),
-        choices: &[c("off", 0.0), c("on", 1.0)],
-        when: When::Now,
-        env: None,
-    },
-    Setting {
-        key: "compile_async",
-        page: Page::Extras,
-        label: "Draw while shaders build",
-        about: "Skips a thing until its shader is built instead of waiting for it: fewer stalls, brief pop-in. Takes effect at the next start.",
-        target: Target::Switch("LARP_COMPILE_ASYNC", &["0", "1"], "off"),
-        choices: &[c("off", 0.0), c("on", 1.0)],
-        when: When::Now,
-        env: None,
-    },
-    Setting {
-        key: "heap_ahead",
-        page: Page::Extras,
-        label: "Make GPU heaps ahead",
-        about: "Fewer hitches, but memory use grows over a long session. Takes effect at the next start.",
-        target: Target::Switch("LARP_HEAP_AHEAD", &["0", "1"], "off"),
-        choices: &[c("off", 0.0), c("on", 1.0)],
-        when: When::Now,
-        env: None,
-    },
-    Setting {
-        key: "bulk_cores",
-        page: Page::Extras,
-        label: "Background work on spare cores",
-        about: "Moves shader and storage work to other cores after warm-up. Tuned on one CPU. Takes effect at the next start.",
-        target: Target::Switch("LARP_BULK_CORES", &["off", "after_warm"], "off"),
-        choices: &[c("off", 0.0), c("on", 1.0)],
-        when: When::Now,
-        env: None,
-    },
-    Setting {
-        key: "core_reserve",
-        page: Page::Extras,
-        label: "Reserve cores for rendering",
-        about: "Keeps cores for the render threads. Made stutter worse on some CPUs. Takes effect at the next start.",
-        target: Target::Switch("LARP_RECORD_SIDE_PARTS", &["priority", "priority,reserve"], "off"),
-        choices: &[c("off", 0.0), c("on", 1.0)],
-        when: When::Now,
-        env: None,
-    },
-    Setting {
-        key: "kept_mips",
-        page: Page::Extras,
-        label: "Kept texture limit",
-        about: "Caps the textures kept after use. A low cap can flicker ground black. Takes effect at the next start.",
-        target: Target::Switch("LARP_KEPT_MIPS_MB", &["0", "1024", "2048", "4096"], "none"),
-        choices: &[c("none", 0.0), c("1 GB", 1.0), c("2 GB", 2.0), c("4 GB", 3.0)],
-        when: When::Now,
-        env: None,
-    },
-    Setting {
-        key: "fg_dilated",
-        page: Page::Extras,
-        label: "Frame gen: dilated motion",
-        about: "A motion flag to try against frame generation ghosting. Takes effect at the next start.",
-        target: Target::Switch("LARP_SLFG_DILATED", &["0", "1"], "off"),
-        choices: &[c("off", 0.0), c("on", 1.0)],
-        when: When::Now,
-        env: None,
-    },
-    Setting {
-        key: "fg_jittered",
-        page: Page::Extras,
-        label: "Frame gen: jittered motion",
-        about: "Another motion flag to try against ghosting. Takes effect at the next start.",
-        target: Target::Switch("LARP_SLFG_JITTERED", &["0", "1"], "off"),
-        choices: &[c("off", 0.0), c("on", 1.0)],
-        when: When::Now,
-        env: None,
-    },
-    Setting {
-        key: "hdr",
-        page: Page::Extras,
-        label: "HDR10",
-        about: "HDR output on an HDR display with Windows HDR on. Takes effect at the next start.",
-        target: Target::Switch("LARP_HDR", &["0", "1"], "off"),
-        choices: &[c("off", 0.0), c("on", 1.0)],
-        when: When::Now,
-        env: None,
-    },
-    Setting {
-        key: "hdr_paper_white",
-        page: Page::Extras,
-        label: "HDR UI white (nits)",
-        about: "Brightness of SDR menus and the interface in HDR. Updates while playing.",
-        target: Target::HdrPaperWhite,
-        choices: &[],
-        when: When::Now,
-        env: None,
-    },
-    Setting {
-        key: "hdr_peak",
-        page: Page::Extras,
-        label: "HDR peak (nits)",
-        about: "Peak brightness reported to the game. Default uses Windows. Takes effect at the next start.",
-        target: Target::Switch("LARP_HDR_MAX_NITS", &[], "display"),
-        choices: &[],
-        when: When::Now,
-        env: None,
-    },
-    Setting {
-        key: "hdr_full_frame",
-        page: Page::Extras,
-        label: "HDR full frame (nits)",
-        about: "Full-screen brightness reported to the game. Default uses Windows. Takes effect at the next start.",
-        target: Target::Switch("LARP_HDR_FULL_FRAME_NITS", &[], "display"),
-        choices: &[],
-        when: When::Now,
-        env: None,
-    },
-    Setting {
-        key: "hdr_black_floor",
-        page: Page::Extras,
-        label: "HDR black floor (nits)",
-        about: "Minimum display luminance reported to the game. Default uses Windows. Takes effect at the next start.",
-        target: Target::Switch("LARP_HDR_MIN_NITS", &[], "display"),
-        choices: &[],
-        when: When::Now,
-        env: None,
-    },
-    Setting {
-        key: "intro_video",
-        page: Page::Misc,
-        label: "Intro video",
-        about: "Plays the Rockstar intro at the start instead of skipping it. Takes effect at the next start.",
-        target: Target::Switch("LARP_INTRO", &["0", "1"], "off"),
-        choices: &[c("off", 0.0), c("on", 1.0)],
-        when: When::Now,
-        env: None,
-    },
-    Setting {
-        key: "texture_cache",
-        page: Page::Picture,
-        label: "Texture cache cap",
-        about: "Most video memory kept for textures not on screen any more. Lower frees memory; textures may load in again when you come back. no cap: the card's room decides.",
-        target: Target::TextureCache,
-        choices: &[c("no cap", 0.0), c("2gb", 2048.0), c("3gb", 3072.0), c("4gb", 4096.0), c("6gb", 6144.0)],
-        when: When::Now,
-        env: Some("LARP_KEPT_MIPS_MB"),
-    },
-    Setting {
-        key: "menu_background",
-        page: Page::Settings,
-        label: "Menu background",
-        about: "Background of the F10 menu, the compiling screen and the F9 panel. picture: opens a window to pick your own picture, any size.",
-        target: Target::Theme(0),
-        choices: &[c("dark", 0.0), c("black", 1.0), c("navy", 2.0), c("purple", 3.0), c("green", 4.0), c("red", 5.0), c("gray", 6.0), c("picture", 7.0)],
-        when: When::Now,
-        env: None,
-    },
-    Setting {
-        key: "menu_color",
-        page: Page::Settings,
-        label: "Menu color",
-        about: "Colour of the tabs, bars and values in the F10 menu, the compiling screen and the F9 panel.",
-        target: Target::Theme(1),
-        choices: &[c("magenta", 0.0), c("blue", 1.0), c("cyan", 2.0), c("green", 3.0), c("red", 4.0), c("orange", 5.0), c("purple", 6.0), c("white", 7.0)],
-        when: When::Now,
-        env: None,
-    },
-    Setting {
-        key: "lens_flare",
-        page: Page::Picture,
-        label: "Lens flare",
-        about: "Turns the lens flare off. Takes effect at the next start.",
-        target: Target::Switch("LARP_NO_LENS_FLARE", &["0", "1"], "on"),
-        choices: &[c("on", 0.0), c("off", 1.0)],
-        when: When::Now,
-        env: None,
-    },
-    Setting {
-        key: "aim_vignette",
-        page: Page::Picture,
-        label: "Aiming vignette",
-        about: "Turns off the dark edges when aiming or moving fast. Takes effect at the next start.",
-        target: Target::Switch("LARP_NO_AIM_VIGNETTE", &["0", "1"], "on"),
-        choices: &[c("on", 0.0), c("off", 1.0)],
-        when: When::Now,
-        env: None,
-    },
-    Setting {
-        key: "depth_of_field",
-        page: Page::Picture,
-        label: "Depth of field",
-        about: "Experimental (vodka). Off: no depth-of-field blur, everything stays in focus. Takes effect at the next start; the shaders it changes are translated again once.",
-        target: Target::Switch("LARP_NO_DEPTH_OF_FIELD", &["0", "1"], "on"),
-        choices: &[c("on", 0.0), c("off", 1.0)],
-        when: When::Now,
-        env: None,
-    },
-    Setting {
-        key: "dark_edges",
-        page: Page::Picture,
-        label: "Dark screen edges",
-        about: "Experimental, partial (vodka): if square blocks show, turn it back on. Off: the top, bottom and sides are not darkened. Takes effect at the next start; the shaders it changes are translated again once.",
-        target: Target::Switch("LARP_NO_DARK_EDGES", &["0", "1"], "on"),
-        choices: &[c("on", 0.0), c("off", 1.0)],
-        when: When::Now,
-        env: None,
-    },
-    Setting {
-        key: "heat_haze",
-        page: Page::Picture,
-        label: "Heat haze",
-        about: "Experimental (vodka). Off: skips heat shimmer distortion while keeping sky and atmosphere intact. Takes effect at the next start; the shaders it changes are translated again once.",
-        target: Target::Switch("LARP_NO_HEAT_HAZE", &["0", "1"], "on"),
-        choices: &[c("on", 0.0), c("off", 1.0)],
-        when: When::Now,
-        env: None,
-    },
-    Setting {
-        key: "even_pacing",
-        page: Page::Picture,
-        label: "Even frame pacing",
-        about: "Never starts a frame early to catch up: less judder with frame generation. Takes effect at the next start.",
-        target: Target::Switch("LARP_EVEN_PACING", &["0", "1"], "off"),
-        choices: &[c("off", 0.0), c("on", 1.0)],
-        when: When::Now,
-        env: None,
-    },
-    Setting {
-        key: "reflex_limit",
-        page: Page::Picture,
-        label: "Reflex frame limit",
-        about: "Reflex holds the frame-rate cap, as NVIDIA asks with frame generation. Takes effect at the next start.",
-        target: Target::Switch("LARP_REFLEX_LIMIT", &["0", "1"], "off"),
-        choices: &[c("off", 0.0), c("on", 1.0)],
-        when: When::Now,
-        env: None,
-    },
-    Setting {
-        key: "luma_sharpen",
-        page: Page::Picture,
-        label: "Extra sharpening",
-        about: "Sharpens the finished picture, under the interface. Takes effect at the next start.",
-        target: Target::Switch("LARP_LUMASHARPEN", &["0", "0.4", "0.8", "1.4"], "off"),
-        choices: &[c("off", 0.0), c("low", 1.0), c("medium", 2.0), c("high", 3.0)],
-        when: When::Now,
-        env: None,
-    },
-    Setting {
-        key: "vibrance",
-        page: Page::Picture,
-        label: "Colour boost",
-        about: "Vibrance: dull colours get stronger. Takes effect at the next start.",
-        target: Target::Switch("LARP_VIBRANCE", &["0", "0.15", "0.3", "0.5"], "off"),
-        choices: &[c("off", 0.0), c("low", 1.0), c("medium", 2.0), c("high", 3.0)],
-        when: When::Now,
-        env: None,
-    },
-    Setting {
-        key: "first_person",
-        page: Page::Controls,
-        label: "First-person view",
-        about: "The view from the character's eyes, on foot and driving. F6 switches it too.",
-        target: Target::FirstPerson,
-        choices: &[c("off", 0.0), c("on", 1.0)],
-        when: When::Now,
-        env: Some("LARP_FIRST_PERSON"),
-    },
-    Setting {
-        key: "weather_fix",
-        page: Page::Extras,
-        label: "Weather fix",
-        about: "Releases stuck weather and keeps seasons in step with the story. Takes effect at the next start.",
-        target: Target::Switch("LARP_WEATHER_FIX", &["off", "1"], "on"),
-        choices: &[c("off", 0.0), c("on", 1.0)],
-        when: When::Now,
-        env: None,
-    },
-    Setting {
-        key: "dlss_model",
-        page: Page::Extras,
-        label: "DLSS model",
-        about: "Which DLSS model upscales. Try another if thin wires glow or smear. Takes effect at the next start.",
-        target: Target::Switch("LARP_DLSS_PRESET", &["M", "K", "J", "L"], "M"),
-        choices: &[c("M", 0.0), c("K", 1.0), c("J", 2.0), c("L", 3.0)],
-        when: When::Now,
-        env: None,
-    },
-    Setting {
-        key: "skip_game_taa",
-        page: Page::Extras,
-        label: "Skip the game's TAA",
-        about: "Turns the game's own anti-aliasing off while DLSS or FSR upscales. May sharpen thin wires. Takes effect at the next start.",
-        target: Target::Switch("LARP_BYPASS_GAME_TAA", &["0", "1"], "off"),
-        choices: &[c("off", 0.0), c("on", 1.0)],
-        when: When::Now,
-        env: None,
-    },
-    Setting {
-        key: "no_vignette",
-        page: Page::Extras,
-        label: "Remove vignette",
-        about: "No darkened screen corners. Takes effect at the next start.",
-        target: Target::Switch("LARP_NO_VIGNETTE", &["0", "1"], "off"),
-        choices: &[c("off", 0.0), c("on", 1.0)],
-        when: When::Now,
-        env: None,
-    },
-    Setting {
-        key: "rt_fast_trace",
-        page: Page::Extras,
-        label: "RT structures built for tracing",
-        about: "Slower to build, faster to trace. Takes effect at the next start.",
-        target: Target::Switch("LARP_RT_FAST_TRACE", &["0", "1"], "off"),
-        choices: &[c("off", 0.0), c("on", 1.0)],
-        when: When::Now,
-        env: None,
-    },
-    Setting {
-        key: "rt_struct_cache",
-        page: Page::Extras,
-        label: "Reuse ray-tracing structures",
-        about: "Reuses structures the game loads again. Takes effect at the next start.",
-        target: Target::Switch("LARP_RT_STRUCT_CACHE", &["0", "1"], "off"),
-        choices: &[c("off", 0.0), c("on", 1.0)],
-        when: When::Now,
-        env: None,
     },
     Setting {
         key: "reflex",
@@ -871,6 +455,96 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("full", 0.0), c("1 level down", 1.0), c("2 levels down", 2.0)],
         when: When::Now,
         env: Some("LARP_TEXTURE_DETAIL"),
+    },
+    Setting {
+        key: "depth_of_field",
+        page: Page::Picture,
+        label: "Depth of field",
+        about: "Experimental. Off: no depth-of-field blur, everything stays in focus.",
+        target: Target::ScreenEffect(ScreenEffect::DepthOfField),
+        choices: SWITCH,
+        when: When::Start("the title's shaders are translated with it once, at start"),
+        env: Some("LARP_DEPTH_OF_FIELD"),
+    },
+    Setting {
+        key: "first_person",
+        page: Page::Picture,
+        label: "First-person view",
+        about: "Switches to the character's view on foot and while driving. F7 also toggles it. Game build 1.0.2.1 only.",
+        target: Target::FirstPerson,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_FIRST_PERSON"),
+    },
+    Setting {
+        key: "vignette",
+        page: Page::Picture,
+        label: "Vignette",
+        about: "Experimental. Off: the corners of the picture are not darkened (the final pass runs a little slower).",
+        target: Target::ScreenEffect(ScreenEffect::Vignette),
+        choices: SWITCH,
+        when: When::Start("the title's shaders are translated with it once, at start"),
+        env: Some("LARP_VIGNETTE"),
+    },
+    Setting {
+        key: "aim_vignette",
+        page: Page::Picture,
+        label: "Aim and speed vignette",
+        about: "Experimental, game build 1.0.2.1 only. Off: no dark vignette when aiming or moving fast; the exposure then stays as it is too.",
+        target: Target::ScreenEffect(ScreenEffect::AimVignette),
+        choices: SWITCH,
+        when: When::Start("the title's code is patched for it once, before it runs"),
+        env: Some("LARP_AIM_VIGNETTE"),
+    },
+    Setting {
+        key: "dark_edges",
+        page: Page::Picture,
+        label: "Dark screen edges",
+        about: "Experimental, partial: if square blocks show, turn it back on. Off: the top, bottom and sides are not darkened.",
+        target: Target::ScreenEffect(ScreenEffect::DarkEdges),
+        choices: SWITCH,
+        when: When::Start("the title's shaders are translated with it once, at start"),
+        env: Some("LARP_DARK_EDGES"),
+    },
+    Setting {
+        key: "heat_haze",
+        page: Page::Picture,
+        label: "Heat haze",
+        about: "Experimental. Off: skips heat shimmer distortion while keeping sky and atmosphere intact.",
+        target: Target::ScreenEffect(ScreenEffect::HeatHaze),
+        choices: SWITCH,
+        when: When::Start("the title's shaders are translated with it once, at start"),
+        env: Some("LARP_HEAT_HAZE"),
+    },
+    Setting {
+        key: "draw_scale",
+        page: Page::Picture,
+        label: "Draw distance scale",
+        about: "Scales object and grass detail distances and raises small-object culling below 100% to cut CPU draw calls live.",
+        target: Target::DrawScale,
+        choices: DRAW_SCALE,
+        when: When::Now,
+        env: Some("LARP_DRAW_SCALE"),
+    },
+    Setting {
+        key: "crowd_density",
+        page: Page::Picture,
+        label: "Crowd density",
+        about: "Scales ambient pedestrian and scenario spawn density live (0% to 150%) to cut CPU AI and draw load (1.0.2.1).",
+        target: Target::CrowdDensity,
+        choices: DENSITY_SCALE,
+        when: When::Now,
+        env: Some("LARP_CROWD_DENSITY"),
+    },
+    Setting {
+        key: "traffic_density",
+        page: Page::Picture,
+        label: "Traffic density",
+        about: "Scales road and parked vehicle spawn density live (0% to 150%) to cut CPU simulation and draw load (1.0.2.1).",
+        target: Target::TrafficDensity,
+        choices: DENSITY_SCALE,
+        when: When::Now,
+        env: Some("LARP_TRAFFIC_DENSITY"),
     },
     Setting {
         key: "scaling_mode",
@@ -1016,7 +690,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("ped_max_texture_quality", "People texture limit", "Highest texture quality of people.", 0x57c, Kind::I32, QUALITY, When::Now),
     untested("ped_prop_max_texture_quality", "People props texture limit", "Highest texture quality of people's props.", 0x580, Kind::I32, QUALITY, When::Now),
     untested("pom_quality", "Parallax occlusion quality", "Quality of parallax occlusion mapping.", 0x584, Kind::I32, QUALITY, When::Now),
-    untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun. Medium at least: Low draws blocky tiles.", 0x588, Kind::I32, &[c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)], When::Now),
+    untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun.", 0x588, Kind::I32, QUALITY, When::Now),
     untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Now),
     untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Now),
     untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Now),
@@ -1051,3 +725,53 @@ pub const SETTINGS: &[Setting] = &[
     untested("timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now),
     untested("manual_mip_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lines(text: &str, width: usize) -> usize {
+        let mut lines = 1;
+        let mut col = 0;
+        for word in text.split_whitespace() {
+            let w = word.chars().count();
+            if col > 0 && col + 1 + w <= width {
+                col += 1 + w;
+            } else {
+                if col > 0 {
+                    lines += 1;
+                }
+                col = w;
+            }
+        }
+        lines
+    }
+
+    #[test]
+    fn every_key_is_in_the_table_once() {
+        for (n, s) in SETTINGS.iter().enumerate() {
+            assert!(SETTINGS[n + 1..].iter().all(|o| o.key != s.key), "{}", s.key);
+            if let Some(env) = s.env {
+                assert!(SETTINGS[n + 1..].iter().all(|o| o.env != Some(env)), "{env}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_screen_effects_keep_the_titles_look_unless_asked() {
+        let keys = ["depth_of_field", "vignette", "aim_vignette", "dark_edges", "heat_haze"];
+        for key in keys {
+            let s = SETTINGS.iter().find(|s| s.key == key).expect(key);
+            assert!(matches!(s.target, Target::ScreenEffect(_)), "{key}");
+            assert_eq!(s.page, Page::Picture, "{key}");
+            assert_eq!(s.choices, SWITCH, "{key}");
+            assert_eq!(s.target.layer_default(), Some("on"), "{key}");
+            assert!(!s.target.in_block(), "{key}");
+            assert!(!s.at_launch(), "{key}");
+            assert!(matches!(s.when, When::Start(_)), "{key}");
+            assert_eq!(s.env, Some(format!("LARP_{}", key.to_ascii_uppercase()).as_str()), "{key}");
+            assert!(s.about.starts_with("Experimental"), "{key}");
+            assert!(lines(s.about, 74) <= 2, "{key}: {}", s.about);
+        }
+    }
+}

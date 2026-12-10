@@ -83,8 +83,7 @@ pub(crate) enum Pool {
     Bind,
     /// Frame generation's own textures (`crate::dlssfg`).
     FrameGen,
-    /// The sharpening pass's copy of the upscaled picture (`crate::sharpen`)
-    /// and ray reconstruction's decoded guides (`crate::rrdecode`).
+    /// The sharpening pass's copy of the upscaled picture (`crate::sharpen`).
     Sharpen,
     /// Upload and staging memory the CPU fills for the card to read.
     Upload,
@@ -370,7 +369,7 @@ fn title_wc_heap_use() -> Option<[u64; 3]> {
 
 /// How often the line is written.
 const EVERY: Duration = Duration::from_secs(30);
-/// How often the line is written when `LARP_MEM_LOG=1` is set in release builds (vodka).
+/// How often the line is written when `LARP_MEM_LOG=1` is set in release builds.
 const EVERY_MEM_LOG: Duration = Duration::from_secs(10);
 
 fn mem_log_enabled() -> bool {
@@ -387,13 +386,16 @@ static OVER: AtomicBool = AtomicBool::new(false);
 /// Once a second (the frame line's): writes the account's line every
 /// [`EVERY`], and at once when the card's use first passes its budget.
 pub(crate) fn second() {
-    crate::ramacct::second(); // the RAM switches' threads, started once (off: one load)
     let force_info = mem_log_enabled();
+    if !force_info && !tracing::enabled!(tracing::Level::DEBUG) {
+        return;
+    }
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;
     let groups = crate::host::host().and_then(|h| h.video_memory_groups());
     let over = groups.is_some_and(|[own, _]| own[1] > own[0]);
-    let passed = over && !OVER.swap(true, Ordering::Relaxed);
+    let was_over = OVER.swap(over, Ordering::Relaxed);
+    let passed = over && !was_over;
     let every = if force_info { EVERY_MEM_LOG } else { EVERY };
     if !passed && now < WRITTEN.load(Ordering::Relaxed) + every.as_millis() as u64 {
         return;

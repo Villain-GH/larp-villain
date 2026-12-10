@@ -2,13 +2,16 @@ Third-party components (not covered by GIMZZY's copyright; each keeps its own li
 
 In the source:
 - D3D12 Memory Allocator: crates/larp-gpu/d3d12ma/LICENSE.txt and NOTICES.txt
-- NVIDIA Image Scaling: crates/larp-gpu/src/nis/LICENSE.txt
+- VI-Ultrawide by outcome (built in, from VODKA): crates/larp-ultrawide/CREDITS.txt
+- libdeflate 1.27: third-party/libdeflate-1.27/COPYING (MIT)
+- libopus 1.5.2 (Xiph.Org): third-party/opus-1.5.2/COPYING (BSD-3-Clause)
+- fp-drivecam by Stygia: crates/larp-loader/src/drivecam/LICENSE-fp-drivecam (MIT)
 - Rust crates listed in Cargo.lock, under their own licenses
 
 Beside the program in packaged builds:
 - NVIDIA Streamline, DLSS and Reflex: bin/streamline/*license.txt
 - AMD FidelityFX runtime (bin/fsr): AMD's license
 - SDL3 (bin/SDL3.dll): zlib license
-- Microsoft D3D12 Agility SDK (bin/D3D12) and Visual C++ runtime: Microsoft's terms
+- Microsoft D3D12 Agility SDK 1.620.2 (bin/D3D12) and Visual C++ runtime: Microsoft's terms
 - MFG Unlocker by dashdogy, if added: MIT for its own code; it also holds Intel
   XeSS data under Intel's license. Ship its LICENSE and NOTICE.md with it.

@@ -1,0 +1,13 @@
+larp-villain 0.7.0 and later are built on VODKA (skuza-oss/vodka, v0.5.1, commit f57e5a4) by skuza,
+a fork of larp, GPL-3.0-or-later (LICENSE). Source: https://github.com/skuza-oss/vodka
+
+This is a modified version of VODKA. The changes: first person (View's fourth step), the first-person
+driving camera (fp-drivecam by Stygia), the Manual 6 gearbox (jackonick), the speedometer, the makeup
+fixes, the AMD/RADV shader fixes (raw typed loads, half sizes, bounded scalar reads), the native
+upscaler (the title's own upscaler at its full output size, upscaler = native), frame generator = off,
+and the program is named larp.exe. VODKA's own launcher (vodka-launcher.exe) is not built or shipped;
+the package starts with series-x.cmd / series-s.cmd on Windows and run-linux.sh on Linux.
+
+VODKA carries material from GIMZZY's larp build; GIMZZY's attribution term applies to that material
+(NOTICE-GIMZZY.txt, COPYRIGHT-GIMZZY.txt). VODKA's built-in VI-Ultrawide is by outcome
+(crates/larp-ultrawide/CREDITS.txt in the source).

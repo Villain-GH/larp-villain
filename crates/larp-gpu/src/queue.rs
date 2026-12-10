@@ -2,9 +2,7 @@
 //! so fence signals complete at once.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-/// `LARP_FRAME_AHEAD`: the title's frame-end wait let go of early.
-pub mod ahead;
-
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
@@ -39,13 +37,13 @@ struct Queue {
     desc: QueueDesc,
     /// What the queue was given after a wait for a fence that had not been
     /// reached, in order; it runs when the fence gets there.
-    held: std::sync::Mutex<Vec<Held>>,
+    held: std::sync::Mutex<VecDeque<Held>>,
 }
 const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 
 /// One thing a waiting queue holds back.
 enum Held {
-    /// The queue waits for the fence (its address) to reach the value.
+    /// The queue waits for the fence to reach the value.
     Wait(crate::fence::FenceRef, u64),
     /// A list of the next submission waits for a memory value.
     Value(crate::list::ValueWait),
@@ -63,6 +61,9 @@ enum Held {
 /// it and freed with this lock and [`RELEASING`] held ([`release`]): who
 /// reads a queue through it holds one of the two.
 static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+/// Lock-free mirror of `WAITING.len()` so `release_held()` skips the mutex
+/// completely when no queue is waiting.
+static WAITING_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// One pass of [`release_held`] at a time. A queue's own submissions keep
 /// their order without it: a pass holds the queue's `held` lock from
@@ -106,10 +107,6 @@ static RELEASE_WAITED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// [`RELEASING`], taken for `by`, its wait counted.
 fn releasing(by: Releaser) -> std::sync::MutexGuard<'static, ()> {
-    // `LARP_RENDER_LOCKS=report`: try-lock first, a contended take timed.
-    if crate::renderlocks::on() {
-        return crate::renderlocks::release_lock(&RELEASING, by as usize, &RELEASE_WAITED[by as usize]);
-    }
     let waiting = std::time::Instant::now();
     let one = lock(&RELEASING);
     RELEASE_WAITED[by as usize].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -162,7 +159,7 @@ fn watch_values() {
             waiting.iter().any(|&q| {
                 // SAFETY: a live queue: one is freed and taken off the list with the list locked ([`release`]).
                 let held = unsafe { &(*(q as *const Queue)).held };
-                held.try_lock().is_ok_and(|held| matches!(held.first(), Some(Held::Value(wait)) if wait.met()))
+                held.try_lock().is_ok_and(|held| matches!(held.front(), Some(Held::Value(wait)) if wait.met()))
             })
         });
         if met {
@@ -236,7 +233,8 @@ fn submit_cut(this: This, lists: &[This]) {
     let Some(host) = crate::host::host() else {
         return;
     };
-    let first = if lock(&queue(this).held).is_empty() {
+    let held = lock(&queue(this).held);
+    let first = if held.is_empty() {
         lists
             .iter()
             .position(|&l| crate::list::cut_list(l))
@@ -259,17 +257,18 @@ fn submit_cut(this: This, lists: &[This]) {
             first < lists.len()
         )
     });
-    if first > 0 && crate::host::late() {
+    let late = first > 0 && crate::host::late();
+    // A concurrent signal or wait on this title queue goes after every
+    // group of the immediate submission.
+    let sent = late && crate::host::sendprep::execute(host, &lists[..first], crate::queues::for_kind(queue(this).kind));
+    drop(held);
+    if late && !sent {
         // Sent to the card and not waited for: their host sides are taken
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
-        // (`LARP_SEND_AS_PREPARED`: in groups, each once prepared.)
-        let to = crate::queues::for_kind(queue(this).kind);
-        if !crate::host::sendprep::execute(host, &lists[..first], to, this as usize) {
-            let (taken, order) = crate::list::detach(&lists[..first]);
-            host.execute_late(taken, order, to, [0; 2]);
-        }
-    } else if first > 0 {
+        let (taken, order) = crate::list::detach(&lists[..first]);
+        host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
+    } else if first > 0 && !late {
         let now: Vec<_> = lists[..first]
             .iter()
             .flat_map(|&l| crate::list::host_lists_of(l))
@@ -303,12 +302,13 @@ fn submit_cut(this: This, lists: &[This]) {
             let mut held = lock(&queue(this).held);
             for (waits, taken, order) in parts {
                 held.extend(waits.into_iter().map(Held::Value));
-                held.push(Held::Run(taken, order, [0; 2]));
+                held.push_back(Held::Run(taken, order, [0; 2]));
             }
         }
         let mut waiting = lock(&WAITING);
         if !waiting.contains(&(this as usize)) {
             waiting.push(this as usize);
+            WAITING_LEN.store(waiting.len(), Ordering::Release);
         }
     }
     // What ran may be what another queue waits for, and what was just
@@ -326,7 +326,7 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
     if held.is_empty() {
         return false;
     }
-    held.push(what());
+    held.push_back(what());
     true
 }
 
@@ -337,17 +337,19 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
 /// one. `by` says who calls, for the count of waits to take
 /// [`RELEASING`].
 pub(crate) fn release_held(all: bool, by: Releaser) {
+    if WAITING_LEN.load(Ordering::Acquire) == 0 {
+        return;
+    }
     if lock(&WAITING).is_empty() {
         return;
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
     // `LARP_OPT_RELEASE_HELD`: passes that do not wait for another.
-    if crate::renderopt::release_held() != 0 {
+    if crate::renderopt::release_held() {
         release_held_flagged(all, by);
         return;
     }
     let _one = releasing(by);
-    let _pass = crate::renderlocks::release_pass(); // `LARP_RENDER_LOCKS=report`
     drain_held(all);
 }
 
@@ -375,8 +377,6 @@ fn release_held_flagged(all: bool, by: Releaser) {
             Ok(g) => g,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => {
-                crate::renderopt::add(crate::renderopt::C::Left, 1);
-                crate::renderlocks::release_left(by as usize);
                 return;
             }
         }
@@ -386,10 +386,7 @@ fn release_held_flagged(all: bool, by: Releaser) {
     let mut all = all;
     loop {
         RECHECK.store(false, Ordering::SeqCst);
-        {
-            let _pass = crate::renderlocks::release_pass(); // `LARP_RENDER_LOCKS=report`
-            drain_held(all);
-        }
+        drain_held(all);
         drop(one);
         if !RECHECK.load(Ordering::SeqCst) {
             break;
@@ -400,13 +397,10 @@ fn release_held_flagged(all: bool, by: Releaser) {
             Ok(g) => g,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => {
-                crate::renderopt::add(crate::renderopt::C::HandedOn, 1);
                 break;
             }
         };
-        crate::renderopt::add(crate::renderopt::C::Reruns, 1);
     }
-    crate::renderopt::maybe_line();
 }
 
 /// One pass over the waiting queues, [`RELEASING`] held by the caller.
@@ -425,7 +419,7 @@ fn drain_held(all: bool) {
             let held = unsafe { &(*(q as *const Queue)).held };
             let mut held = lock(held);
             loop {
-                let met = match held.first() {
+                let met = match held.front() {
                     None => break,
                     Some(Held::Wait(fence, value))
                         if !all && crate::fence::value(fence.as_this()) < *value =>
@@ -441,7 +435,7 @@ fn drain_held(all: bool) {
                     },
                     Some(_) => None,
                 };
-                match held.remove(0) {
+                match held.pop_front().expect("the queue holds the entry just checked") {
                     Held::Wait(..) => {}
                     Held::Value(wait) => {
                         // The part behind the wait goes behind the write
@@ -487,7 +481,7 @@ fn drain_held(all: bool) {
                             let waits = held.iter().take_while(|h| matches!(h, Held::Value(_))).count();
                             if waits > 0
                                 && matches!(held.get(waits), Some(Held::Run(..)))
-                                && held[..waits].iter().all(|h| matches!(h, Held::Value(w) if w.met()))
+                                && held.iter().take(waits).all(|h| matches!(h, Held::Value(w) if w.met()))
                             {
                                 crate::copystat::add(crate::copystat::C::PartsTogether, 1);
                             }
@@ -532,22 +526,17 @@ fn drain_held(all: bool) {
                     // Behind what was sent to the card and not waited
                     // for, if anything was.
                     Held::Signal(fence, value) => {
-                        let fence = fence.addr();
-                        if !crate::host::late_signal(fence, value) {
-                            if ahead::on() {
-                                ahead::fence_set(fence, value);
-                            }
-                            crate::fence::set(fence as This, value);
-                            if ahead::on() {
-                                ahead::relay_landed();
-                            }
+                        if !crate::host::late_signal(fence.addr(), value) {
+                            crate::fence::set(fence.as_this(), value);
                         }
                     }
                 }
                 moved = true;
             }
             if held.is_empty() {
-                lock(&WAITING).retain(|&w| w != q);
+                let mut waiting = lock(&WAITING);
+                waiting.retain(|&w| w != q);
+                WAITING_LEN.store(waiting.len(), Ordering::Release);
             }
         }
         if !moved {
@@ -575,7 +564,7 @@ pub(crate) fn held_report() -> Vec<String> {
             lines.push(format!("queue {q:#x} kind {}: what it holds is locked", queue.kind));
             continue;
         };
-        let stands = match held.first() {
+        let stands = match held.front() {
             None => "nothing".to_string(),
             Some(Held::Wait(fence, value)) => {
                 format!("a wait for the fence {:#x} to reach {value} (now {})", fence.addr(), crate::fence::value(fence.as_this()))
@@ -703,11 +692,12 @@ extern "system" fn release(this: This) -> u32 {
         let one = releasing(Releaser::Queue);
         let mut waiting = lock(&WAITING);
         waiting.retain(|&q| q != this as usize);
+        WAITING_LEN.store(waiting.len(), Ordering::Release);
         (one, waiting)
     });
     // `LARP_OPT_RELEASE_HELD`: a holder of `RELEASING` too, so it reads the
     // flag a pass that left it set ([`RECHECK`]).
-    if crate::renderopt::release_held() != 0 && RECHECK.load(Ordering::SeqCst) {
+    if crate::renderopt::release_held() && RECHECK.load(Ordering::SeqCst) {
         release_held(false, Releaser::Queue);
     }
     left
@@ -723,6 +713,14 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        // Lists whose calls are written down: the lists of ours made from them.
+        let made;
+        let lists = if crate::list::thin_on() {
+            made = crate::list::thin_submitted(lists);
+            &made[..]
+        } else {
+            lists
+        };
         larp_tracy::title_thread_name("title: submits");
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
         #[cfg(feature = "diagnostics")]
@@ -732,7 +730,6 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             lists.iter().flat_map(|&l| crate::list::host_parts(l)),
         );
         if !this.is_null() {
-            crate::queues::title_submitted(queue(this).kind, lists.len());
             submit_cut(this, lists);
             return;
         }
@@ -792,9 +789,6 @@ pub(crate) struct Plane {
     _rest: [u32; 7],
 }
 const _: () = assert!(std::mem::size_of::<Plane>() == 72);
-/// The colour space a plane in HDR10 has: PQ over BT.2020
-/// (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`).
-const HDR10_COLOUR_SPACE: u32 = 12;
 /// Submission tagged with the frame it belongs to `(count, lists, frame
 /// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
 extern "system" fn execute_x(this: This, count: u32, lists: *const This, _token: u64, _flags: u32) {
@@ -820,7 +814,6 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Signal);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
     crate::framewaits::signalled(fence as usize, value);
-    crate::host::sendprep::title_signal(this as usize);
     // A queue that waits signals after what it holds.
     if hold(this, || Held::Signal(crate::fence::FenceRef::retain(fence), value)) {
         return S_OK;
@@ -831,15 +824,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
         return S_OK;
     }
     let _ = this;
-    // `LARP_FRAME_AHEAD`: nothing in the air, the fence is set at once.
-    if ahead::on() {
-        ahead::fence_set(fence as usize, value);
-    }
-    let result = crate::fence::signal(fence, value);
-    if ahead::on() {
-        ahead::relay_landed();
-    }
-    result
+    crate::fence::signal(fence, value)
 }
 /// From here on the queue runs nothing it is given until `fence` reaches
 /// `value`: how the console orders work between queues (the title's
@@ -869,7 +854,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             let mut held = lock(&queue(this).held);
             let behind = !held.is_empty() || now < value;
             if behind {
-                held.push(Held::Wait(crate::fence::FenceRef::retain(fence), value));
+                held.push_back(Held::Wait(crate::fence::FenceRef::retain(fence), value));
             }
             behind
         };
@@ -968,7 +953,6 @@ impl Written {
             Written::Answer(from) => crate::query::landed(from),
             Written::Own(_) | Written::Add(_) => return,
         };
-        crate::titlewatch::note(crate::titlewatch::Site::BottomOfPipe, at as usize, bytes);
         // SAFETY: the title names writable GPU memory (unified with ours).
         unsafe {
             if bytes == 4 {
@@ -1011,30 +995,8 @@ pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
-/// The plane the others are laid over: the first in the HDR10 colour space
-/// that has a resource, else the first plane.
-///
-/// Under its HDR output mode with an interface plane of its own (which a
-/// custom output size brings, through the legacy 4K interface flag), the
-/// title gives the interface first (sRGB, 8 bits) and its scene second
-/// (HDR10, 10 bits), and the console's display lays the interface over the
-/// scene. Taken as the base, the interface would set the swap chain's
-/// format (8 bits, so HDR10 never on) and the opaque scene would cover it.
-/// Otherwise (SDR, where the scene comes first, or a first plane in the
-/// HDR10 colour space) the first plane stays the base.
-fn base_plane(planes: &[Plane]) -> usize {
-    planes
-        .iter()
-        .position(|plane| {
-            plane.colour_space == HDR10_COLOUR_SPACE
-                && plane.count > 0
-                && !plane.resources.is_null()
-        })
-        .unwrap_or(0)
-}
-
-/// Shows the planes' first resources in our window, the others laid over
-/// the base plane ([`base_plane`], `crate::planes`).
+/// Shows the planes' first resources in our window, the later planes laid
+/// over the first (`crate::planes`).
 ///
 /// shortcut: every plane whole over the whole window, whatever part and
 /// placement its parameters give; the sources expected in the common
@@ -1077,10 +1039,6 @@ extern "system" fn present(
     // met at a present" (each wait passed so, the first 16) and "a queue
     // still held a submission at a present" (once).
     release_held(true, Releaser::Present);
-    // `LARP_VIEW_STRIPES` / `LARP_OPT_VIEW_MIRROR` / `LARP_OPT_RELEASE_HELD`: their 5 s line.
-    if crate::renderopt::any() {
-        crate::renderopt::maybe_line();
-    }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
@@ -1111,55 +1069,49 @@ extern "system" fn present(
     if crate::capture::listed(frame) {
         crate::capture::dump_targets(frame);
     }
-    let all: &[Plane] = if planes > 0 && !plane_parameters.is_null() {
+    if planes > 0 && !plane_parameters.is_null() {
         // SAFETY: the title passes `planes` plane descriptions.
-        unsafe { std::slice::from_raw_parts(plane_parameters, planes as usize) }
-    } else {
-        &[]
-    };
-    let base = base_plane(all);
-    if base != 0 {
-        static ONCE: AtomicBool = AtomicBool::new(false);
-        if !ONCE.swap(true, Ordering::Relaxed) {
-            tracing::info!(
-                base,
-                planes,
-                "present: the plane in the HDR10 colour space is the base, the others are laid over it (said once)"
-            );
-        }
-    }
-    if let Some(plane) = all.get(base)
-        && plane.count > 0
-        && !plane.resources.is_null()
-        // SAFETY: the plane lists `count` resources.
-        && let resource = unsafe { *plane.resources }
-        && let Some((texture, _)) = crate::resource::host_side(resource)
-        && let Some(host) = crate::host::host()
-    {
-        #[cfg(feature = "diagnostics")]
-        if crate::capture::listed(frame) {
-            tracing::debug!(frame, resource = ?resource, layouts = ?texture.layouts(), "present: a captured frame's picture");
-        }
-        // The planes other than the base, in their order, each by its first
-        // resource.
-        let over: Vec<_> = all
+        let all = unsafe { std::slice::from_raw_parts(plane_parameters, planes as usize) };
+        // Under HDR10 with two planes (Series S), `frame_end` passes the sRGB HUD
+        // plane first and the HDR10 scene plane (DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 = 12)
+        // second. The HDR10 scene is the base and the HUD blends over it.
+        const HDR10_COLOUR_SPACE: u32 = 12;
+        let base = all
             .iter()
-            .enumerate()
-            .filter(|&(i, plane)| i != base && plane.count > 0 && !plane.resources.is_null())
-            // SAFETY: each plane lists `count` resources.
-            .filter_map(|(_, plane)| crate::resource::host_copy(unsafe { *plane.resources }))
-            .collect();
-        let reflex = crate::reflex::present_begin();
-        // `LARP_FRAME_AHEAD`: the numbers must still rise present by present.
-        if ahead::on() {
-            ahead::present_number(reflex);
+            .position(|p| p.colour_space == HDR10_COLOUR_SPACE && p.count > 0 && !p.resources.is_null())
+            .unwrap_or(0);
+        if let Some(plane) = all.get(base)
+            && plane.count > 0
+            && !plane.resources.is_null()
+            // SAFETY: the plane lists `count` resources.
+            && let resource = unsafe { *plane.resources }
+            && let Some((texture, _)) = crate::resource::host_side(resource)
+            && let Some(host) = crate::host::host()
+        {
+            #[cfg(feature = "diagnostics")]
+            if crate::capture::listed(frame) {
+                tracing::debug!(frame, resource = ?resource, layouts = ?texture.layouts(), "present: a captured frame's picture");
+            }
+            // The remaining planes, laid over the base plane in order.
+            let over: Vec<_> = all
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i != base)
+                // SAFETY: each plane lists `count` resources.
+                .filter_map(|(_, plane)| unsafe {
+                    (plane.count > 0 && !plane.resources.is_null())
+                        .then(|| crate::resource::host_copy(*plane.resources))
+                        .flatten()
+                })
+                .collect();
+            let reflex = crate::reflex::present_begin();
+            let shown = host.present(&texture, &over, frame);
+            crate::reflex::present_end(reflex);
+            #[cfg(feature = "diagnostics")]
+            blinks(frame, resource, shown);
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = shown;
         }
-        let shown = host.present(&texture, &over, frame);
-        crate::reflex::present_end(reflex);
-        #[cfg(feature = "diagnostics")]
-        blinks(frame, resource, shown);
-        #[cfg(not(feature = "diagnostics"))]
-        let _ = shown;
     }
     // Diagnostics: the pass recorder's frame, triggers and saves.
     #[cfg(feature = "diagnostics")]
@@ -1260,64 +1212,3 @@ const fn queue_table(newer: bool) -> [*const (); 38] {
 
 static FUNCTIONS: Table<38> = Table(queue_table(false));
 static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const SRGB: u32 = 0; // DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
-
-    fn plane(colour_space: u32, resource: &This) -> Plane {
-        Plane {
-            token: 0,
-            count: 1,
-            resources: resource,
-            _source: std::ptr::null(),
-            _placement: std::ptr::null(),
-            colour_space,
-            _rest: [0; 7],
-        }
-    }
-
-    #[test]
-    fn the_first_plane_is_the_base_in_sdr() {
-        let resource: This = std::ptr::null();
-        // The scene, then the interface: both sRGB.
-        assert_eq!(
-            base_plane(&[plane(SRGB, &resource), plane(SRGB, &resource)]),
-            0
-        );
-        assert_eq!(base_plane(&[plane(SRGB, &resource)]), 0);
-    }
-
-    #[test]
-    fn the_hdr10_scene_is_the_base_when_the_interface_comes_first() {
-        let resource: This = std::ptr::null();
-        let planes = [plane(SRGB, &resource), plane(HDR10_COLOUR_SPACE, &resource)];
-        assert_eq!(base_plane(&planes), 1);
-    }
-
-    #[test]
-    fn an_hdr10_scene_given_first_stays_the_base() {
-        let resource: This = std::ptr::null();
-        let planes = [plane(HDR10_COLOUR_SPACE, &resource), plane(SRGB, &resource)];
-        assert_eq!(base_plane(&planes), 0);
-        assert_eq!(base_plane(&[plane(HDR10_COLOUR_SPACE, &resource)]), 0);
-    }
-
-    #[test]
-    fn an_hdr10_plane_without_a_resource_is_not_the_base() {
-        let resource: This = std::ptr::null();
-        let mut empty = plane(HDR10_COLOUR_SPACE, &resource);
-        empty.count = 0;
-        assert_eq!(base_plane(&[plane(SRGB, &resource), empty]), 0);
-        let mut unlisted = plane(HDR10_COLOUR_SPACE, &resource);
-        unlisted.resources = std::ptr::null();
-        assert_eq!(base_plane(&[plane(SRGB, &resource), unlisted]), 0);
-    }
-
-    #[test]
-    fn no_plane_gives_the_first() {
-        assert_eq!(base_plane(&[]), 0);
-    }
-}

@@ -1,6 +1,6 @@
-//! On by default, mph (`LARP_SPEEDOMETER=kmh` for km/h; `0`, `false`, `no` or `off` turn it off): a box in the bottom right
+//! `LARP_SPEEDOMETER=1` (or `mph`; `kmh` for km/h): a box in the bottom right
 //! corner of the output (an overlay panel, [`crate::overlay`]), shown only
-//! while the player is in a vehicle.
+//! while the player is in a vehicle. Off without the switch.
 //!
 //! `LARP_SPEEDOMETER_LAYOUT=dial` (the default) draws a round dial
 //! ([`overlay::Dial`]): a rev counter (numbers in thousands, a red band from
@@ -113,15 +113,15 @@ impl Units {
     }
 }
 
-/// The units `LARP_SPEEDOMETER` asks for: mph unless it says `kmh`; none (off) for `0`, `false`, `no` or `off`.
+/// The units `LARP_SPEEDOMETER` asks for; none: off.
 fn units() -> Option<Units> {
     static SET: OnceLock<Option<Units>> = OnceLock::new();
     *SET.get_or_init(|| {
         let set = std::env::var("LARP_SPEEDOMETER").unwrap_or_default();
         let units = match set.trim().to_ascii_lowercase().as_str() {
-            "0" | "false" | "no" | "off" => None,
+            "1" | "mph" => Some(Units::Mph),
             "kmh" => Some(Units::Kmh),
-            _ => Some(Units::Mph),
+            _ => None,
         };
         if let Some(units) = units {
             tracing::info!(?units, "speedometer on (LARP_SPEEDOMETER): drawn while in a vehicle");

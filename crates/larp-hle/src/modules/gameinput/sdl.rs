@@ -95,6 +95,27 @@ const HINTS: [(&CStr, &CStr); 3] = [
     (c"SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", c"1"),
 ];
 
+/// Hints that keep SDL away from Sony's pads (its HIDAPI drivers and its
+/// gamepad list), so the layer's own HID reader (`playstation.rs`) owns them:
+/// only that reader sends the title's adaptive-trigger effects, light bar and
+/// PS5 rumble. SDL would otherwise read them first and the HID reader would
+/// stand aside (larpcity/larp's docs: "Not with SDL3.dll").
+const PS_TO_HID_HINTS: [(&CStr, &CStr); 3] = [
+    (c"SDL_JOYSTICK_HIDAPI_PS4", c"0"),
+    (c"SDL_JOYSTICK_HIDAPI_PS5", c"0"),
+    (
+        c"SDL_GAMECONTROLLER_IGNORE_DEVICES",
+        c"0x054C/0x05C4,0x054C/0x09CC,0x054C/0x0BA0,0x054C/0x0CE6,0x054C/0x0DF2",
+    ),
+];
+
+/// Whether Sony's pads go to the HID reader rather than SDL: unless the
+/// PlayStation reader is off (`LARP_DUALSENSE=0`) or `LARP_DS_SDL=1`.
+fn ps_pads_to_hid() -> bool {
+    super::playstation::mode() != super::playstation::Mode::Off
+        && !std::env::var("LARP_DS_SDL").is_ok_and(|v| v.trim() == "1")
+}
+
 type Gamepad = *mut c_void;
 type Export = unsafe extern "system" fn() -> isize;
 
@@ -138,24 +159,6 @@ api! {
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
-    set_gamepad_led: c"SDL_SetGamepadLED" => unsafe extern "C" fn(Gamepad, u8, u8, u8) -> bool,
-    send_gamepad_effect: c"SDL_SendGamepadEffect" => unsafe extern "C" fn(Gamepad, *const c_void, c_int) -> bool,
-}
-
-/// GIMZZY: DualSense extras, `LARP_DS_LIGHTBAR=RRGGBB` sets the
-/// lightbar at the connect; the title's own effects follow it ([`Pads::effects`]).
-fn dualsense_extras(api: &Api, gamepad: Gamepad, name: &str) {
-    if !name.to_ascii_lowercase().contains("dualsense") {
-        return;
-    }
-    // Unset: the PlayStation version's magenta; `off` leaves the bar alone.
-    let hex = std::env::var("LARP_DS_LIGHTBAR").unwrap_or_else(|_| "ff0090".to_owned());
-    if let Ok(rgb) = u32::from_str_radix(hex.trim().trim_start_matches('#'), 16)
-    {
-        // SAFETY: an open gamepad.
-        let ok = unsafe { (api.set_gamepad_led)(gamepad, (rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8) };
-        tracing::info!(ok, "host pads: DualSense lightbar {hex}");
-    }
 }
 
 impl Api {
@@ -225,6 +228,16 @@ unsafe fn text(s: *const c_char) -> String {
     }
 }
 
+fn is_playstation_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("dualsense")
+        || lower.contains("dualshock")
+        || lower.contains("playstation")
+        || lower.contains("ps5")
+        || lower.contains("ps4")
+        || lower.contains("sony")
+}
+
 /// A slot's pad as the poll reads it.
 #[derive(Clone, Copy)]
 struct Snapshot {
@@ -233,6 +246,8 @@ struct Snapshot {
     down: u32,
     /// The changes of the slot's state the thread has seen.
     changes: u32,
+    /// Whether this pad is a PlayStation controller (DualSense / DualShock 4).
+    is_playstation: bool,
 }
 
 /// Between the thread and the source.
@@ -257,6 +272,10 @@ impl Source for Sdl {
         };
         self.packets.read(slot, pad.changes, pad.down, &pad.state);
         Some(pad.state)
+    }
+
+    fn pad_is_playstation(&self, slot: usize) -> bool {
+        lock(&self.shared.pads)[slot].is_some_and(|p| p.is_playstation)
     }
 
     fn keys(&mut self) -> Vec<KeyState> {
@@ -313,6 +332,12 @@ fn sdl() -> Result<(Api, String), String> {
         for (name, value) in HINTS {
             (api.set_hint)(name.as_ptr(), value.as_ptr());
         }
+        if ps_pads_to_hid() {
+            for (name, value) in PS_TO_HID_HINTS {
+                (api.set_hint)(name.as_ptr(), value.as_ptr());
+            }
+            tracing::info!("host pads: PlayStation pads left to the HID reader (adaptive triggers, light bar, rumble); LARP_DS_SDL=1 gives them to SDL");
+        }
         if !(api.init)(SDL_INIT_GAMEPAD) {
             let why = api.error();
             (api.quit)();
@@ -342,9 +367,6 @@ struct Pad {
     raw: Raw,
     /// The speeds being held, and when they were last sent.
     rumble: Option<((u16, u16), Instant)>,
-    dualsense: bool,
-    triggers: super::playstation::Triggers,
-    lightbar: Option<[u8; 3]>,
 }
 
 /// A pad's state as SDL gives it: our button bits, the axes.
@@ -457,7 +479,6 @@ impl Thread<'_> {
         self.plug();
         self.read();
         self.rumble();
-        self.effects();
     }
 
     /// Closes the pads that went, opens those that came.
@@ -476,12 +497,8 @@ impl Thread<'_> {
             tracing::info!(slot, "host pads: disconnected: {}", pad.name);
             // SAFETY: an open gamepad, closed once.
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
-            let was_dualsense = self.pads[slot].as_ref().is_some_and(|p| p.dualsense);
             self.pads[slot] = None;
             lock(&self.shared.pads)[slot] = None;
-            if was_dualsense && !self.pads.iter().flatten().any(|p| p.dualsense) {
-                super::playstation::connected(false);
-            }
         }
         self.refused.retain(|id| listed.contains(id));
         for id in listed {
@@ -504,12 +521,8 @@ impl Thread<'_> {
             }
             // SAFETY: an open gamepad; its name or null.
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
-            tracing::info!(slot, "host pads: connected: {name}");
-            dualsense_extras(&self.api, gamepad, &name);
-            let dualsense = name.to_ascii_lowercase().contains("dualsense");
-            if dualsense {
-                super::playstation::connected(true);
-            }
+            let is_playstation = is_playstation_name(&name);
+            tracing::info!(slot, is_playstation, "host pads: connected: {name}");
             let raw = Raw::read(&self.api, gamepad);
             self.pads[slot] = Some(Pad {
                 id,
@@ -517,15 +530,13 @@ impl Thread<'_> {
                 name,
                 raw,
                 rumble: None,
-                dualsense,
-                triggers: Default::default(),
-                lightbar: None,
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);
             lock(&self.shared.pads)[slot] = Some(Snapshot {
                 state: raw.state(),
                 down: raw.down(),
                 changes: self.changes[slot],
+                is_playstation,
             });
         }
     }
@@ -545,6 +556,7 @@ impl Thread<'_> {
                     state: raw.state(),
                     down: raw.down(),
                     changes: self.changes[slot],
+                    is_playstation: is_playstation_name(&pad.name),
                 });
             }
         }
@@ -592,38 +604,6 @@ impl Thread<'_> {
                 );
             }
             pad.rumble = (!stop).then(|| (speeds, Instant::now()));
-        }
-    }
-
-    /// The title's trigger effects and light bar colour to each DualSense, when they change.
-    fn effects(&mut self) {
-        let wanted = super::playstation::triggers();
-        let colour = super::playstation::lightbar();
-        for pad in self.pads.iter_mut().flatten().filter(|p| p.dualsense) {
-            let send = super::playstation::resolve_trigger_transition(pad.triggers, wanted);
-            if send != pad.triggers {
-                pad.triggers = send;
-                // The report's effects state (47 bytes): enable bits at 0 (0x04 right trigger,
-                // 0x08 left), the right effect at 10, the left at 21.
-                let mut effects = [0u8; 47];
-                for (bit, at, effect) in [(0x04u8, 10usize, send.right), (0x08, 21, send.left)] {
-                    if effect[0] != 0 {
-                        effects[0] |= bit;
-                        effects[at..at + 11].copy_from_slice(&effect);
-                    }
-                }
-                if effects[0] != 0 {
-                    // SAFETY: an open gamepad; 47 bytes.
-                    unsafe { (self.api.send_gamepad_effect)(pad.gamepad, effects.as_ptr().cast(), 47) };
-                }
-            }
-            if let Some([r, g, b]) = colour
-                && pad.lightbar != colour
-            {
-                pad.lightbar = colour;
-                // SAFETY: an open gamepad.
-                unsafe { (self.api.set_gamepad_led)(pad.gamepad, r, g, b) };
-            }
         }
     }
 

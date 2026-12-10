@@ -24,9 +24,8 @@
 //! or more is listed, and every copy that asked at all by the kind of
 //! creation at its start. Logged in the frame lines ([`report`]).
 //!
-//! Outside diagnostics builds only [`Who`] and an [`Ask`] of who asked
-//! (one byte: `crate::cardmem::placeline` reads it) exist, so that the
-//! callers need no conditions.
+//! Outside diagnostics builds only [`Who`] and a zero-sized [`Ask`] exist,
+//! so that the callers need no conditions.
 
 #![cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 
@@ -88,12 +87,10 @@ const WHO_WORDS: [&str; WHOS] = [
 ];
 
 /// What a refresh was scheduled for: who, and the bytes from its address
-/// the title's call declares (`None`: no size is known). Zero-sized
-/// outside diagnostics builds.
+/// the title's call declares (`None`: no size is known). The binding kind
+/// is also used by the placement mover in release builds.
 #[derive(Clone, Copy)]
 pub(crate) struct Ask {
-    /// Kept in every build: `LARP_PLACE_LINE` (`crate::cardmem::placeline`)
-    /// classes the copies left in the PC's memory by who asks for them.
     who: Who,
     /// `u64::MAX`: unknown.
     #[cfg(feature = "diagnostics")]

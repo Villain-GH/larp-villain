@@ -1,4 +1,3 @@
-// GIMZZY - modified build, 2026-12-05. SPDX-License-Identifier: GPL-3.0-or-later
 //! One tracing setup for every binary.
 //!
 //! Filter with `LARP_LOG` (falls back to `RUST_LOG`), e.g.
@@ -47,11 +46,19 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
 /// The most verbose level this build can log.
-const CAP: LevelFilter = LevelFilter::TRACE;
+const CAP: LevelFilter = if cfg!(feature = "diagnostics") {
+    LevelFilter::TRACE
+} else {
+    LevelFilter::INFO
+};
 
 /// The filter without `LARP_LOG`: info, and in a diagnostics build the
 /// debug lines of the layer's own crates (every target starting `larp`).
-const DEFAULT: &str = "info,larp=debug";
+const DEFAULT: &str = if cfg!(feature = "diagnostics") {
+    "info,larp=debug"
+} else {
+    "info"
+};
 
 pub fn init() {
     let filter = std::env::var("LARP_LOG")
@@ -65,8 +72,6 @@ pub fn init() {
         .with(
             tracing_subscriber::fmt::layer()
                 .with_target(true)
-                .with_thread_names(true)
-                .with_ansi(false)
                 .with_writer(std::io::stderr),
         )
         .try_init();

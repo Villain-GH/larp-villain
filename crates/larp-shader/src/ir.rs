@@ -79,12 +79,45 @@ pub enum Exit {
     Indirect,
 }
 
+/// Inline successor list for a basic block's [`Exit`] (0..=2 edges),
+/// avoiding heap `Vec` allocations during CFG traversals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Successors {
+    items: [usize; 2],
+    len: u8,
+}
+
+impl Successors {
+    #[inline]
+    fn one(b: usize) -> Self {
+        Self { items: [b, 0], len: 1 }
+    }
+}
+
+impl std::ops::Deref for Successors {
+    type Target = [usize];
+    #[inline]
+    fn deref(&self) -> &[usize] {
+        &self.items[..usize::from(self.len)]
+    }
+}
+
+impl IntoIterator for Successors {
+    type Item = usize;
+    type IntoIter = std::iter::Take<std::array::IntoIter<usize, 2>>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.items.into_iter().take(usize::from(self.len))
+    }
+}
+
 impl Exit {
-    pub fn successors(&self) -> Vec<usize> {
+    #[inline]
+    pub fn successors(&self) -> Successors {
         match *self {
-            Exit::Jump(b) => vec![b],
-            Exit::Branch { taken, not_taken } => vec![taken, not_taken],
-            Exit::End | Exit::Indirect => vec![],
+            Exit::Jump(b) => Successors { items: [b, 0], len: 1 },
+            Exit::Branch { taken, not_taken } => Successors { items: [taken, not_taken], len: 2 },
+            Exit::End | Exit::Indirect => Successors { items: [0, 0], len: 0 },
         }
     }
 }
@@ -128,16 +161,6 @@ impl Inst {
 /// ([`ShaderError::Unsupported`]).
 pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderError> {
     let mut list = gfx10::decode(code)?;
-    // A folded program's VGPR bases (`crate::fold`): the machine words hold the
-    // console numbers and the upper copies, named through a base.
-    let bases = crate::fold::vgpr_bases(code);
-    if !bases.is_empty() {
-        for inst in &mut list {
-            if let Ok(k) = bases.binary_search_by_key(&inst.offset, |b| b.0) {
-                inst.vgpr_base = bases[k].1;
-            }
-        }
-    }
     let lanes = 1 + u8::from(wave64);
     let isa = |offset, reason| ShaderError::Isa { offset, reason };
 
@@ -287,6 +310,15 @@ fn unspill(
             }
             _ => None,
         }
+    }
+    // Fast path: scalar parking only ever matches `v_writelane_b32` or
+    // `v_readlane_b32`. Skip the full `fields()` + `effects()` pass for the
+    // common case where no lane spill/reload exists.
+    if !list
+        .iter()
+        .any(|inst| matches!(inst.name(), Some("v_writelane_b32" | "v_readlane_b32")))
+    {
+        return Vec::new();
     }
     // VGPRs used by parking alone, the scalar codes the program uses, and
     // per instruction the scalar codes it writes.
@@ -477,7 +509,6 @@ fn unspill(
             encoding,
             opcode,
             words: vec![word],
-            vgpr_base: (0, 0),
         };
     };
     // `s_mov_b32` / `s_mov_b64 dst, src` (SOP1, opcodes 3 and 4); `s_nop`. A code
@@ -1047,42 +1078,20 @@ pub(crate) fn gone_on() -> bool {
 }
 
 thread_local! {
-    /// See [`gone_on`].
-    static GONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Whether the program being translated is one whose every loop in a region a skip leaves
-/// out ends on a scalar count, whatever the wave's lanes hold: for the programs
-/// `emit::by_hash::COUNTED_LOOPS` names ([`with_counted`]). For them the stall guard keeps only
-/// its first test (a loop that provably never ends for a wave with no lane).
-pub(crate) fn counted_on() -> bool {
-    COUNTED.get()
-}
-
-thread_local! {
-    /// See [`counted_on`].
-    static COUNTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-thread_local! {
     /// See [`stall_guard_off`].
     static STALL_GUARD_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`note_still_wide`].
     static STILL_WIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`loops_open`].
+    static LOOPS_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`gone_on`].
+    static GONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Whether [`without_skips`] leaves out the cautious half of its stall guard (the skips kept
-/// in front of a region that reads lanes and has any loop): for a console wave64 compute
-/// program that the guard leaves at 64 lanes on a host of 32-lane waves, which refuses its
-/// pipeline, so the program would not run at all ([`without_stall_guard`]). A skip in front
-/// of a loop that provably never ends for a wave with no lane is kept either way.
-/// (larp-winner, from LarpCity v1.3.0, GPL-3.0-or-later.)
 pub(crate) fn stall_guard_off() -> bool {
     STALL_GUARD_OFF.get()
 }
 
-/// Runs `f` with [`stall_guard_off`]; says whether the program was still left at 64 lanes
-/// ([`note_still_wide`]).
 pub(crate) fn without_stall_guard<R>(f: impl FnOnce() -> R) -> (R, bool) {
     let before = STALL_GUARD_OFF.replace(true);
     let wide = STILL_WIDE.replace(false);
@@ -1091,16 +1100,23 @@ pub(crate) fn without_stall_guard<R>(f: impl FnOnce() -> R) -> (R, bool) {
     (r, STILL_WIDE.replace(wide))
 }
 
-/// The program translated under [`without_stall_guard`] is left at 64 lanes all the same.
 pub(crate) fn note_still_wide() {
     STILL_WIDE.set(true);
 }
 
-/// Runs `f` with [`counted_on`] for the program being translated on this thread.
-pub(crate) fn with_counted<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    let before = COUNTED.replace(on);
+/// Whether [`without_skips`] leaves out the cautious half of its stall guard for the program
+/// being translated, when it also keeps its left-out branches as marks ([`gone_on`]): for the
+/// programs `emit::by_hash::LOOPS_OPEN` names ([`with_loops_open`]). Others keep it, as the
+/// water program it was written for (CS_TransmissionVolumetrics_Tiled) needs.
+pub(crate) fn loops_open() -> bool {
+    LOOPS_OPEN.get()
+}
+
+/// Runs `f` with [`loops_open`] for the program being translated on this thread.
+pub(crate) fn with_loops_open<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let before = LOOPS_OPEN.replace(on);
     let r = f();
-    COUNTED.set(before);
+    LOOPS_OPEN.set(before);
     r
 }
 
@@ -1269,7 +1285,7 @@ fn unfit(p: &Program) -> Vec<usize> {
         // the ways a wave with no lane left may go, inside the region: no cycle
         let next = |x: usize| -> Vec<usize> {
             let all = match ways[x] {
-                Some(w) if site.region[w.header] => vec![w.to],
+                Some(w) if site.region[w.header] => Successors::one(w.to),
                 _ => p.blocks[x].exit.successors(),
             };
             all.into_iter().filter(|&t| site.region[t]).collect()
@@ -1434,10 +1450,6 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         copy_through_phis(p, &mut copy);
     }
     let root = |v: Value| if deep { follow(&copy, v) } else { v };
-    // Stall guard, ported by hand from gamingwithhomie/larp (ir.rs at #432's head, which needs
-    // it whole for the tiled shadow programs: without its cautious half they hung an RTX 4080,
-    // Xid 109). This tree had none; here it is used only for the programs `STRIPPED_GONE`
-    // names ([`gone_on`]), so that no other program's translation changes.
     // Port of Darner water mosaic fix (`water_shading:CS_TransmissionVolumetrics_Tiled`):
     // keep `s_cbranch_execz` skips whose skipped region contains a loop that never ends
     // when EXEC is empty (otherwise the watchdog aborts the tile and leaves dark 8x8
@@ -1613,12 +1625,8 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                 .any(|i| i.name().starts_with("v_readfirstlane") || i.name().starts_with("v_readlane"))
         });
         let start: State = (first, b, facts);
-        // A loop that provably never ends for a wave with no lane is always guarded. The
-        // second test (a region that reads lanes and has any loop at all) is a cautious one
-        // that also holds for loops bounded by scalar counters, which end on any wave; it is
-        // left out under `stall_guard_off`, and for the programs whose loops are all counted
-        // ([`counted_on`]).
-        decided_cycle(start.clone()) || !counted_on() && !stall_guard_off() && reads_lanes && any_cycle(start)
+        let cautious = !stall_guard_off() && !(gone_on() && loops_open()) && reads_lanes;
+        decided_cycle(start.clone()) || cautious && any_cycle(start)
     };
     // The region a skip of `b` to `target` leaves out, if it is a pure skip.
     let skipped = |b: usize, target: usize, first: usize| -> Option<Vec<bool>> {
@@ -1668,7 +1676,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         if !deep && join.preds.iter().any(|&q| q != b && !inside[q]) {
             return None;
         }
-        if gone_on() && stalls(b, target, first, &inside) {
+        if stalls(b, target, first, &inside) {
             return None;
         }
         Some(inside)
@@ -2010,12 +2018,9 @@ fn multi_entry_loop(blocks: &[Block], inside: &[bool]) -> Option<(Vec<bool>, Vec
         let mut seen = vec![false; blocks.len()];
         let mut stack = vec![from];
         while let Some(b) = stack.pop() {
-            let next = if forward {
-                blocks[b].exit.successors()
-            } else {
-                blocks[b].preds.clone()
-            };
-            for n in next {
+            let succs = blocks[b].exit.successors();
+            let next: &[usize] = if forward { &succs } else { &blocks[b].preds };
+            for &n in next {
                 if inside[n] && !seen[n] {
                     seen[n] = true;
                     stack.push(n);
@@ -2168,11 +2173,6 @@ const DROPPED: &[&str] = &[
     "v_pipeflush",
     "v_clrexcp",
 ];
-
-/// The VGPRs the IR names: the machine's 0-255, and a folded program's twins
-/// (`gfx10::Instruction::vgpr_base`) below it too. A folded program whose two
-/// copies would need more does not fold (`fold::fits_host_regs`).
-pub const MAX_VGPRS: u16 = 256;
 
 /// Registers read, registers written.
 type Effects = (Vec<Reg>, Vec<Reg>);
@@ -2560,12 +2560,3 @@ fn add_regs(op: &Operand, lanes: u8, out: &mut Vec<Reg>) -> Result<(), ()> {
 
 #[cfg(test)]
 mod tests;
-
-/// The registers a machine instruction reads and writes, decoded as the given
-/// wave size: what a rewrite of a program's code (`crate::fold`) asks about
-/// instructions that are not in a [`Program`] yet. `None` for one the IR drops,
-/// or one whose fields do not decode.
-pub(crate) fn machine_effects(inst: &Instruction, wave64: bool, vgprs: u16) -> Option<Effects> {
-    let name = inst.name()?;
-    effects(inst, &inst.fields(wave64), name, 1 + u8::from(wave64), vgprs).ok().flatten()
-}

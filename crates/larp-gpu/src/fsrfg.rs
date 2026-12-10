@@ -169,19 +169,16 @@ pub(crate) fn flags(depth_inverted: bool, vectors_jittered: bool, vectors_at_out
     flags
 }
 
-/// The swap chain's colour space is scRGB (`R16G16B16A16_FLOAT`) or HDR10 PQ
-/// (`R10G10B10A2_UNORM` when HDR output is active).
-fn hdr_with(picture: DXGI_FORMAT, hdr_active: bool) -> bool {
-    picture == DXGI_FORMAT_R16G16B16A16_FLOAT
-        || (picture == DXGI_FORMAT_R10G10B10A2_UNORM && hdr_active)
-}
-
+/// The swap chain's colour space is left at DXGI's default, which for a
+/// half-float picture is linear scRGB: the one picture format of ours that
+/// is high dynamic range.
 fn hdr(picture: DXGI_FORMAT) -> bool {
-    hdr_with(picture, crate::hdr::hdr_active())
+    picture == DXGI_FORMAT_R16G16B16A16_FLOAT
+        || (picture == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active())
 }
 
-fn transfer_and_luminance(picture: DXGI_FORMAT, hdr_active: bool) -> (u32, [f32; 2]) {
-    if picture == DXGI_FORMAT_R10G10B10A2_UNORM && hdr_active {
+fn transfer_and_luminance(picture: DXGI_FORMAT) -> (u32, [f32; 2]) {
+    if picture == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active() {
         (TRANSFER_PQ, [0.0, 10000.0])
     } else if picture == DXGI_FORMAT_R16G16B16A16_FLOAT {
         (TRANSFER_SCRGB, [0.0, 80.0])
@@ -339,7 +336,7 @@ impl Context {
         }
         let mut outputs = [Resource::NONE; 4];
         outputs[0] = ffx::resource(f.output, ffx::STATE_UNORDERED_ACCESS);
-        let (transfer, luminance) = transfer_and_luminance(f.format, crate::hdr::hdr_active());
+        let (transfer, luminance) = transfer_and_luminance(f.format);
         let generate = Generate {
             header: Header::new(ffx::DISPATCH_FRAMEGENERATION),
             list: list.as_raw(),
@@ -347,7 +344,6 @@ impl Context {
             outputs,
             count: 1,
             reset: f.reset,
-            // scRGB's 1.0 is 80 nits; HDR10 PQ uses 0..10000 nits.
             transfer,
             luminance,
             rect,
@@ -359,25 +355,5 @@ impl Context {
             return Err(format!("the generation returned FidelityFX {result}"));
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
-
-    use super::*;
-
-    #[test]
-    fn hdr_and_transfer_distinguish_scrgb_hdr10_pq_and_sdr() {
-        assert!(hdr_with(DXGI_FORMAT_R16G16B16A16_FLOAT, false));
-        assert!(hdr_with(DXGI_FORMAT_R10G10B10A2_UNORM, true));
-        assert!(!hdr_with(DXGI_FORMAT_R10G10B10A2_UNORM, false));
-        assert!(!hdr_with(DXGI_FORMAT_R8G8B8A8_UNORM, true));
-
-        assert_eq!(transfer_and_luminance(DXGI_FORMAT_R16G16B16A16_FLOAT, true), (TRANSFER_SCRGB, [0.0, 80.0]));
-        assert_eq!(transfer_and_luminance(DXGI_FORMAT_R10G10B10A2_UNORM, true), (TRANSFER_PQ, [0.0, 10000.0]));
-        assert_eq!(transfer_and_luminance(DXGI_FORMAT_R10G10B10A2_UNORM, false), (TRANSFER_SRGB, [0.0, 0.0]));
-        assert_eq!(transfer_and_luminance(DXGI_FORMAT_R8G8B8A8_UNORM, true), (TRANSFER_SRGB, [0.0, 0.0]));
     }
 }

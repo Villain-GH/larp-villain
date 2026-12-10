@@ -1,4 +1,3 @@
-// Ported from Darner (GPL-3.0); GIMZZY - modified build, 2026-12-05
 //! The keyboard's stand-in gamepad: which key drives each gamepad control.
 //!
 //! Input reads the keys through it, and anything that shows a control to

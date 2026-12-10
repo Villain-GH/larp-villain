@@ -46,9 +46,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 #[cfg(feature = "diagnostics")]
 use std::sync::Mutex;
 
-use windows::Win32::Graphics::Direct3D12::*;
-
-use crate::host::{Host, HostList};
+use crate::host::{Host, HostList, SubmissionTail};
 use crate::resource::HostTexture;
 
 pub mod buffers;
@@ -210,7 +208,7 @@ pub(crate) fn mapped(
 
 // ----- The copies -----
 
-/// The list behind submission `number` of `runs` that copies each texture
+/// Records into the tail of submission `number` of `runs` to copy each texture
 /// read through a readback buffer that their lists wrote (and each asked
 /// for since the last submission) into its buffer (`buffers`), and the
 /// readback objects' ranges they wrote (`readbacks`), leaving each texture
@@ -219,23 +217,29 @@ pub(crate) fn mapped(
 /// layouts are those the runs leave it in. The textures it takes to the
 /// copy layout and back go into `moved` (by host copy), for the order
 /// between the host queues.
-pub(crate) fn behind(
+pub(crate) fn behind<'a>(
     host: &Host,
-    runs: &[&HostList],
+    runs: &[&'a HostList],
     number: u64,
     moved: &mut Vec<usize>,
-) -> Option<ID3D12CommandList> {
-    let last = runs.last()?;
+    tail: &mut Option<SubmissionTail<'a>>,
+) {
+    let Some(&last) = runs.last() else { return };
     // The textures read through a buffer that the runs' lists wrote.
     let kept = buffers::written(runs);
     // The readback objects the runs' lists wrote, and the check's compares.
     let buffer_copies = readbacks::copies(host, runs, number);
-    // `LARP_ALIAS_SHARE=verify`: the alias pool's mirrors and byte compares
-    // (`crate::poolheap::bytes`), at the end of the same list.
-    let alias = crate::poolheap::bytes::behind(runs);
-    if kept.is_empty() && buffer_copies.is_empty() && alias.is_none() {
-        return None;
+    if kept.is_empty() && buffer_copies.is_empty() {
+        return;
     }
+    if tail.is_none() {
+        *tail = last.open_behind();
+    }
+    let Some(tail) = tail else {
+        buffers::not_recorded(&kept);
+        readbacks::not_recorded(&buffer_copies);
+        return;
+    };
     let frame = crate::frame::current();
     // Every host texture copied, once.
     let mut sources: Vec<&Arc<HostTexture>> = Vec::new();
@@ -249,16 +253,7 @@ pub(crate) fn behind(
     // copy reads it, where those do not hold that, and back.
     let mut to = Vec::new();
     let mut from = Vec::new();
-    // `LARP_COMPUTE_WAITS` (`crate::computegate`): behind a compute-type
-    // list the copies may go on a compute-type list too (no split onto the
-    // graphics queue) where every texture copied is in layouts a compute
-    // list may name and the alias pool's work is not with them.
-    let watch = crate::computegate::waits_watch() && last.compute_typed();
-    let mut layouts_legal = true;
     for copy in &sources {
-        if watch && !crate::barriers::compute_layouts(copy) {
-            layouts_legal = false;
-        }
         let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
         if !there.is_empty() {
             moved.push(Arc::as_ptr(copy) as usize);
@@ -266,40 +261,19 @@ pub(crate) fn behind(
         to.extend(there);
         from.extend(back);
     }
-    let legal = watch && {
-        // (Must be zero: layouts a compute list may name bracketed to one
-        // it may not.)
-        let bracketed = crate::barriers::compute_barriers(&to) && crate::barriers::compute_barriers(&from);
-        crate::computegate::behind_decided(layouts_legal, bracketed, alias.is_some());
-        layouts_legal && bracketed && alias.is_none()
-    };
-    let list = last.record_behind(legal, |list| {
-        // The textures are live (the runs and the work hold them).
-        crate::barriers::record_textures(list, &to);
-        buffers::record(list, &kept);
-        crate::barriers::record_textures(list, &from);
-        readbacks::record(list, &buffer_copies);
-        if let Some(alias) = &alias {
-            alias.record(list);
-        }
-    });
-    let Some(list) = list else {
-        buffers::not_recorded(&kept);
-        readbacks::not_recorded(&buffer_copies);
-        if let Some(alias) = alias {
-            crate::poolheap::bytes::not_recorded(alias);
-        }
-        return None;
-    };
-    if let Some(alias) = alias {
-        crate::poolheap::bytes::recorded(last, alias);
-    }
+    tail.mark("layer: copies back behind the lists");
+    let list = tail.list();
+    // The textures are live (the runs and the work hold them).
+    crate::barriers::record_textures(list, &to);
+    buffers::record(list, &kept);
+    crate::barriers::record_textures(list, &from);
+    readbacks::record(list, &buffer_copies);
+    tail.finish_mark();
     readbacks::recorded(last, buffer_copies, frame);
     buffers::sent(&kept, frame);
     if !kept.is_empty() {
         last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k, frame)).collect());
     }
-    Some(list)
 }
 
 /// The copies into textures' readback buffers of a submission that has

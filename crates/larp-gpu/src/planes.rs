@@ -10,22 +10,17 @@
 //! it passes is the constant 0, 0, 1, 1) whatever its size, and the
 //! console's display lays them over each other.
 //!
-//! Here the window's back buffer is the screen: every plane is drawn over
-//! all of it, stretched if it is of another size, the base plane as it is
-//! and each other one, in the order the title gives them, blended over what
-//! is there by its alpha. The blend takes the plane's colours as already
-//! weighted by its alpha (one, one minus alpha): that is what blending
-//! interface elements into a cleared target leaves in it.
-//!
-//! The base is the first plane, except under an HDR output mode with two
-//! planes: there `frame_end` gives the interface first (sRGB, 8 bits) and
-//! the scene second (HDR10 colour space, 10 bits), and the scene is the
-//! base, the interface blended over it (`queue::base_plane`).
+//! The window's back buffer has the first plane's resolution. Later planes
+//! are sampled over the full buffer and blended in the order the title
+//! gives them, so a 4K interface scales to a 1080p scene. The interface is
+//! premultiplied by its alpha when drawn into its cleared target, so the
+//! composition uses blend factors one and one minus source alpha.
 //!
 //! Not read in the title: the blend its own one-plane path uses for the
-//! same picture.
+//! same picture, and the order under an HDR output mode, where `frame_end`
+//! gives the interface first (the layer reports no such mode).
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::RECT;
@@ -36,7 +31,6 @@ const SOURCE: &str = r#"
 Texture2D<float4> plane : register(t0);
 SamplerState stretch : register(s0);
 cbuffer Params : register(b0) {
-    float exposure_mul;
     float paper_white_nits;
     uint flags;
 };
@@ -50,18 +44,13 @@ Corner corner(uint i : SV_VertexID) {
     c.at = float4(c.uv.x * 2.0 - 1.0, 1.0 - c.uv.y * 2.0, 0.0, 1.0);
     return c;
 }
-float3 pq_to_linear(float3 pq) {
-    float3 p = pow(max(pq, 0.0), 1.0 / 78.84375);
-    float3 num = max(p - 0.8359375, 0.0);
-    float3 den = max(18.8515625 - 18.6875 * p, 1e-6);
-    return pow(num / den, 1.0 / 0.1593017578125) * 10000.0;
-}
 float3 linear_to_pq(float3 nits) {
     float3 y = saturate(nits / 10000.0);
     float3 p = pow(y, 0.1593017578125);
     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
 }
-float4 encode_output(float4 col) {
+float4 texel(Corner c) : SV_Target {
+    float4 col = plane.Sample(stretch, c.uv);
     // flags & 2: SDR UI plane over HDR10 PQ back buffer (un-premultiply before sRGB->PQ, then re-premultiply)
     if ((flags & 2u) != 0u) {
         float alpha = saturate(col.a);
@@ -74,123 +63,10 @@ float4 encode_output(float4 col) {
         );
         col.rgb = linear_to_pq(lin2020 * paper_white_nits) * alpha;
         col.a = alpha;
-        return col;
-    }
-    if (exposure_mul != 1.0) {
-        if ((flags & 1u) != 0u) {
-            col.rgb = linear_to_pq(pq_to_linear(col.rgb) * exposure_mul);
-        } else {
-            float3 lin = pow(max(col.rgb, 0.0), 2.2) * exposure_mul;
-            col.rgb = pow(saturate(lin), 1.0 / 2.2);
-        }
     }
     return col;
 }
-float4 texel(Corner c) : SV_Target {
-    float4 col = plane.Sample(stretch, c.uv);
-    // flags & 4: speckle filter, never on a blended plane: lone bright or dark pixels, against
-    // the 8 around them, and specks two or three pixels wide, against the ring two pixels out.
-    if ((flags & 4u) != 0u) {
-        uint w, h;
-        plane.GetDimensions(w, h);
-        float2 px = 1.0 / float2(max(w, 1u), max(h, 1u));
-        float3 luma = float3(0.299, 0.587, 0.114);
-        float3 mx = 0, mn = 1e9, sum = 0;
-        [unroll] for (int i = 0; i < 9; i++) {
-            if (i == 4) continue;
-            float3 t = plane.SampleLevel(stretch, c.uv + float2(i % 3 - 1, i / 3 - 1) * px, 0).rgb;
-            mx = max(mx, t);
-            mn = min(mn, t);
-            sum += t;
-        }
-        float lc = dot(col.rgb, luma);
-        float ln = dot(mn, luma);
-        if (lc > dot(mx, luma) * 1.8 + 0.12) col.rgb = mx;
-        else if (lc < ln * 0.35 && ln > 0.08) col.rgb = sum / 8.0;
-        else {
-            float3 rmx = 0, rsum = 0;
-            [unroll] for (int j = 0; j < 25; j++) {
-                int dx = j % 5 - 2, dy = j / 5 - 2;
-                if (max(abs(dx), abs(dy)) != 2) continue;
-                float3 t = plane.SampleLevel(stretch, c.uv + float2(dx, dy) * px, 0).rgb;
-                rmx = max(rmx, t);
-                rsum += t;
-            }
-            if (lc > dot(rmx, luma) * 1.6 + 0.10) col.rgb = rsum / 16.0;
-        }
-    }
-    return encode_output(col);
-}
-// A plane larger than the target: each target pixel is the average of the
-// plane's texels under its footprint, each weighted by how much of it is
-// covered (an area filter). The footprint in texels is the uv's step from
-// one target pixel to the next times the plane's size (uv runs 0..1 over
-// the target).
-float4 area(Corner c) : SV_Target {
-    uint w, h;
-    plane.GetDimensions(w, h);
-    float2 size = float2(w, h);
-    float2 step = float2(abs(ddx(c.uv.x)), abs(ddy(c.uv.y))) * size;
-    float2 lo = c.uv * size - 0.5 * step;
-    float2 hi = lo + step;
-    int2 first = int2(floor(lo));
-    int2 last = min(int2(ceil(hi)) - 1, first + 7);
-    int2 most = int2(w, h) - 1;
-    float4 sum = 0.0;
-    float total = 0.0;
-    [loop] for (int y = first.y; y <= last.y; ++y) {
-        float wy = max(min(hi.y, y + 1.0) - max(lo.y, float(y)), 0.0);
-        [loop] for (int x = first.x; x <= last.x; ++x) {
-            float wx = max(min(hi.x, x + 1.0) - max(lo.x, float(x)), 0.0);
-            float k = wx * wy;
-            sum += k * plane.Load(int3(clamp(int2(x, y), int2(0, 0), most), 0));
-            total += k;
-        }
-    }
-    return encode_output(sum / max(total, 1e-6));
-}
 "#;
-
-/// Live exposure offset in EV (`LARP_EXPOSURE`, -2.0 to +2.0, 0.0 = off), stored as f32 bits.
-static EXPOSURE_EV: AtomicU32 = AtomicU32::new(0);
-
-/// Sets the live exposure offset in EV (clamped to `-2.0..=2.0`, 0.0 = off).
-pub fn ask_exposure(ev: f64) {
-    let clamped = if ev.is_finite() { (ev as f32).clamp(-2.0, 2.0) } else { 0.0 };
-    EXPOSURE_EV.store(clamped.to_bits(), Ordering::Relaxed);
-}
-
-/// Current exposure offset in EV.
-pub fn exposure_ev() -> f32 {
-    f32::from_bits(EXPOSURE_EV.load(Ordering::Relaxed))
-}
-
-/// GIMZZY: the speckle filter, from the F10 menu.
-static SPECKLE: AtomicBool = AtomicBool::new(false);
-
-/// Turns the speckle filter (lone bright or dark pixels cleaned) on or off.
-pub fn ask_speckle(on: bool) {
-    SPECKLE.store(on, Ordering::Relaxed);
-}
-
-fn speckle_active() -> bool {
-    SPECKLE.load(Ordering::Relaxed)
-}
-
-/// Whether the first plane must be drawn, not copied: an exposure offset or the speckle filter.
-pub(crate) fn exposure_active() -> bool {
-    exposure_ev().abs() > 1e-4 || speckle_active()
-}
-
-/// Status string for the F10 settings menu.
-pub fn exposure_status() -> String {
-    let ev = exposure_ev();
-    if ev.abs() <= 1e-4 {
-        String::new()
-    } else {
-        format!("Active: {ev:+.2} EV ({:.2}x linear brightness).", ev.exp2())
-    }
-}
 
 /// Views of planes, in a heap of ours used as a ring: a view lasts until
 /// its list has run, and a present records one for each plane it draws.
@@ -206,8 +82,7 @@ struct Pass {
     step: u32,
     next: AtomicU32,
     root: ID3D12RootSignature,
-    /// By target format, blending, and area filter (else the stretch).
-    made: Mutex<Vec<(i32, bool, bool, Option<ID3D12PipelineState>)>>,
+    made: Mutex<Vec<(i32, bool, Option<ID3D12PipelineState>)>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -251,7 +126,7 @@ impl Pass {
                     Constants: D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: 0,
-                        Num32BitValues: 3,
+                        Num32BitValues: 2,
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -304,28 +179,27 @@ impl Pass {
     }
 
     /// The pipeline that draws into a target of `format`, blending over it
-    /// (`blend`) or not, with the area filter (`area`, for a plane larger
-    /// than the target) or the stretch.
-    fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool, area: bool) -> Option<ID3D12PipelineState> {
+    /// (`blend`) or not.
+    fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> Option<ID3D12PipelineState> {
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, _, _, pipeline)) = made.iter().find(|m| (m.0, m.1, m.2) == (format.0, blend, area)) {
+        if let Some((_, _, pipeline)) = made.iter().find(|m| (m.0, m.1) == (format.0, blend)) {
             return pipeline.clone();
         }
-        let pipeline = match self.make(device, format, blend, area) {
+        let pipeline = match self.make(device, format, blend) {
             Ok(pipeline) => Some(pipeline),
             Err(e) => {
-                tracing::warn!(error = %e, format = format.0, blend, area, "present planes: no pipeline to draw one, it is not shown");
+                tracing::warn!(error = %e, format = format.0, blend, "present planes: no pipeline to draw one, it is not shown");
                 None
             }
         };
-        made.push((format.0, blend, area, pipeline.clone()));
+        made.push((format.0, blend, pipeline.clone()));
         pipeline
     }
 
-    fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool, area: bool) -> windows::core::Result<ID3D12PipelineState> {
+    fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> windows::core::Result<ID3D12PipelineState> {
         use windows::core::s;
         let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
-        let ps = crate::host::compile(SOURCE, if area { s!("area") } else { s!("texel") }, s!("ps_5_1"))?;
+        let ps = crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1"))?;
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
         let mut blending = D3D12_BLEND_DESC::default();
         blending.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
@@ -392,7 +266,7 @@ pub(crate) fn record_in(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
     back: &ID3D12Resource,
-    size: [u32; 2],
+    _size: [u32; 2],
     format: DXGI_FORMAT,
     plane: &ID3D12Resource,
     viewed: DXGI_FORMAT,
@@ -401,14 +275,7 @@ pub(crate) fn record_in(
     extent: [u32; 2],
 ) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
-    // A plane larger than the target either way is scaled down with the
-    // area filter; any other with the stretch, as always (with the window's
-    // picture the size of the largest plane, as unless `LARP_PRESENT_SIZE`
-    // is `output`, no plane is larger).
-    // SAFETY: a live resource.
-    let of = unsafe { plane.GetDesc() };
-    let area = of.Width > u64::from(extent[0]) || of.Height > extent[1];
-    let Some(pipeline) = pass.pipeline(&host.device, format, blend, area) else { return false };
+    let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
     let slot = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
     let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: viewed,
@@ -431,17 +298,8 @@ pub(crate) fn record_in(
         list.SetPipelineState(&pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
         let hdr = crate::hdr::hdr_active();
-        let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
-        let paper_white = crate::hdr::paper_white();
-        let flags: u32 = if hdr && blend {
-            2
-        } else if hdr {
-            1
-        } else {
-            0
-        };
-        let flags = flags | if !blend && speckle_active() { 4 } else { 0 };
-        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
+        let flags: u32 = if hdr && blend { 2 } else if hdr { 1 } else { 0 };
+        let constants = [crate::hdr::paper_white().to_bits(), flags];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         list.OMSetRenderTargets(1, Some(&target), false, None);
         list.RSSetViewports(&[D3D12_VIEWPORT {

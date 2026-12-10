@@ -1,4 +1,3 @@
-// GIMZZY - modified build, 2026-12-05. SPDX-License-Identifier: GPL-3.0-or-later
 //! Shared plumbing for every larp crate and tool.
 //!
 //! * [`config`]: where the user's files live (never inside the repository).
@@ -10,6 +9,7 @@ pub mod config;
 pub mod logging;
 pub mod pad;
 pub mod policy;
+pub mod switch;
 
 pub use config::Config;
 pub use policy::{PolicyError, ensure_outside_repo};

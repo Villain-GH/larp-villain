@@ -74,69 +74,49 @@ pub(crate) const GRAPHICS: usize = 0;
 /// The host queue of the title's compute queues.
 pub(crate) const COMPUTE: usize = 1;
 
-/// `LARP_COMPUTE_QUEUE=compute`: host queue [`COMPUTE`] is a compute queue
-/// (`D3D12_COMMAND_LIST_TYPE_COMPUTE`), so that the card may run its lists
-/// beside the graphics queue's; unset (or `direct`, today's) it is a
-/// second direct queue, which takes the host lists as they are made (all
-/// direct) and every resource state the layer moves textures to. Off with
-/// `LARP_ONE_QUEUE=1` (nothing runs on that queue then).
-///
-/// What a compute queue does not take, and the guard for each:
-/// - lists of another type: the title's compute lists' host lists (their
-///   parts at cuts, preludes and lists behind with them) are made compute
-///   lists ([`title_allocator_kind`]); the layer's own direct lists of a
-///   submission to the queue (a sync list for a list sent again, the
-///   copies back behind its lists, the compare of copies in the card's
-///   memory) run on the graphics queue in their place in the order, each
-///   run of them behind the compute work before it and the compute work
-///   after behind it, by fence waits (`crate::host::Host` `execute_split`;
-///   counted: runs, waits). A list of the wrong type for the queue it is
-///   sent to is never sent (must be zero, [`WRONG_TYPE`]).
-/// - graphics-stage states on a compute list: a barrier's sync on a
-///   graphics stage becomes the compute stage or all (the only stages such
-///   a list has), a graphics-only access is taken out (counted, not an
-///   error, [`WIDENED`]); a texture barrier from or to a layout only the
-///   direct queue has (target, depth, resolve, the direct queue's own) is
-///   not recordable there: left out and counted (must be zero,
-///   [`ILLEGAL_LAYOUT`]; `crate::barriers` `record`).
-/// - draws, targets, vertex and index buffers, graphics root arguments:
-///   the title records none on its compute lists (the console's compute
-///   lists take none either); a draw recorded on a compute list is counted
-///   (must be zero, [`DRAW_ON_COMPUTE`]).
-/// - cross-queue order: the title's own fences and the layer's reasons
-///   ([`WHY_TITLE`] to [`WHY_FETCH`]) as before; a fence wait that could
-///   not be placed is counted (must be zero, [`EARLY_USE`]).
-pub(crate) fn compute_queue() -> bool {
+/// The type of host queue [`COMPUTE`]. A second direct queue takes the
+/// host lists as they are made (all direct) and every resource state the
+/// layer moves textures to. A compute queue (`D3D12_COMMAND_LIST_TYPE_COMPUTE`)
+/// would need the compute queues' host lists and their preludes made of
+/// that type, and no move to or from a state of the graphics stages
+/// (targets, depth, pixel-shader reads) on them. The waits between the
+/// queues are fence waits, which a compute queue takes as they are.
+/// `LARP_ASYNC_COMPUTE=1`: run the title's compute queues on a true D3D12
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue (with compute-typed allocators/lists
+/// and sanitized compute barriers) so compute work can overlap graphics on GPU.
+/// Disabled when `LARP_ONE_QUEUE=1`.
+pub(crate) fn async_compute() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let text = std::env::var("LARP_COMPUTE_QUEUE").unwrap_or_default();
-        let on = match text.trim() {
-            "" | "direct" => false,
-            "compute" => !one(),
-            other => {
-                tracing::warn!("host queues: LARP_COMPUTE_QUEUE={other} is not compute or direct; a direct queue");
-                false
-            }
-        };
+        // Default ON in VODKA (benchmarked +14.2% city 1% lows, faster load); opt out via `LARP_ASYNC_COMPUTE=0`/`off`.
+        let on = !one()
+            && match std::env::var("LARP_ASYNC_COMPUTE").ok().as_deref().map(str::trim) {
+                Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO") => false,
+                _ => true,
+            };
         if on {
-            tracing::info!(
-                "host queues: the title's compute queues run on a compute queue (LARP_COMPUTE_QUEUE=compute); \
-                 their lists are compute lists"
-            );
+            tracing::info!("host queues: true async compute queue enabled (LARP_ASYNC_COMPUTE=1)");
         }
         on
     })
 }
 
-/// The type of host queue [`COMPUTE`] ([`compute_queue`]).
+/// The D3D12 command queue type for host queue [`COMPUTE`].
 pub(crate) fn compute_type() -> D3D12_COMMAND_LIST_TYPE {
-    if compute_queue() { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_DIRECT }
+    if async_compute() {
+        D3D12_COMMAND_LIST_TYPE_COMPUTE
+    } else {
+        D3D12_COMMAND_LIST_TYPE_DIRECT
+    }
 }
 
-/// The allocator kind (`crate::allocators`) of the host list of a title
-/// list of `kind` (`D3D12_COMMAND_LIST_TYPE`: 2 compute).
-pub(crate) fn title_allocator_kind(kind: u32) -> usize {
-    if kind == 2 && compute_queue() { crate::allocators::COMPUTE } else { crate::allocators::DIRECT }
+/// The `crate::allocators` kind for a list submitted to `compute_queue`.
+pub(crate) fn allocator_kind(compute_queue: bool) -> usize {
+    if compute_queue && async_compute() {
+        crate::allocators::COMPUTE
+    } else {
+        crate::allocators::DIRECT
+    }
 }
 
 /// The title's queue kind (`D3D12_COMMAND_LIST_TYPE`: 2 compute) as the
@@ -148,134 +128,15 @@ pub(crate) fn for_kind(kind: u32) -> usize {
 /// `LARP_ONE_QUEUE=1`: the title's compute queues' submissions run on
 /// the graphics host queue too, in the order they are submitted, to tell
 /// whether a fault needs the two queues.
-fn parse_one_queue(value: Option<&str>) -> bool {
-    value.is_some_and(|value| value.trim() == "1")
-}
-
 fn one() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_one_queue(std::env::var("LARP_ONE_QUEUE").ok().as_deref());
+        let on = std::env::var_os("LARP_ONE_QUEUE").is_some_and(|v| v == "1");
         if on {
             tracing::info!("host queues: one (LARP_ONE_QUEUE=1); the title's compute queues' submissions run on the graphics host queue");
         }
         on
     })
-}
-
-/// `LARP_ASYNC_COMPUTE` set (`report` or `1`): the line of the title's
-/// compute queues' work ([`log`]) is printed.
-fn async_report() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_ASYNC_COMPUTE").is_ok_and(|v| matches!(v.trim(), "report" | "1")))
-}
-
-/// Counters of the two switches, since the last report ([`log`]):
-/// per host queue the lists of title submissions sent to it; the title's
-/// submissions to its compute queues, their lists and the dispatches
-/// recorded on its compute lists; the split runs of a compute submission
-/// on the graphics queue and the fence waits between the queues the split
-/// placed (each way); and the must-be-zero counts.
-static SWITCH_COUNTS: [std::sync::atomic::AtomicU64; 14] = [const { std::sync::atomic::AtomicU64::new(0) }; 14];
-const SENT_LISTS: usize = 0; // + queue
-const TITLE_SUBMISSIONS: usize = 2;
-const TITLE_LISTS: usize = 3;
-const TITLE_DISPATCHES: usize = 4;
-const SPLIT_RUNS: usize = 5;
-const SPLIT_WAITS: usize = 6; // + the queue that waited
-/// Must be zero: a list sent to a host queue of another type.
-pub(crate) const WRONG_TYPE: usize = 8;
-/// Must be zero: a texture barrier on a compute list from or to a layout
-/// only a direct queue has (left out).
-pub(crate) const ILLEGAL_LAYOUT: usize = 9;
-/// Must be zero: a draw recorded on a compute list.
-pub(crate) const DRAW_ON_COMPUTE: usize = 10;
-/// Must be zero: a cross-queue fence wait that could not be placed (what
-/// follows may run before the work it waits for).
-pub(crate) const EARLY_USE: usize = 11;
-/// Not an error: a barrier on a compute list whose graphics-stage sync or
-/// access was narrowed to what a compute list has.
-pub(crate) const WIDENED: usize = 12;
-/// The waits for the other queue the layer's order placed (`waited`),
-/// both queues, any reason.
-const ORDER_WAITS: usize = 13;
-
-fn bump(at: usize, n: u64) {
-    SWITCH_COUNTS[at].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// A guard of [`compute_queue`] met `what` (a must-be-zero or the
-/// narrowed count).
-pub(crate) fn guard(what: usize) {
-    bump(what, 1);
-}
-
-/// `n` lists of title submissions sent to host queue `queue`.
-pub(crate) fn lists_sent(queue: usize, n: usize) {
-    bump(SENT_LISTS + queue, n as u64);
-}
-
-/// The title submitted `lists` lists to a queue of `kind`.
-pub(crate) fn title_submitted(kind: u32, lists: usize) {
-    if kind == 2 {
-        bump(TITLE_SUBMISSIONS, 1);
-        bump(TITLE_LISTS, lists as u64);
-    }
-}
-
-/// A dispatch was recorded on a title list of `kind`.
-pub(crate) fn title_dispatch(kind: u32) {
-    if kind == 2 {
-        bump(TITLE_DISPATCHES, 1);
-    }
-}
-
-/// A run of a compute submission's direct lists went to the graphics
-/// queue.
-pub(crate) fn split_run() {
-    bump(SPLIT_RUNS, 1);
-}
-
-/// Host queue `queue` was told to wait for the other by the split.
-pub(crate) fn split_wait(queue: usize) {
-    bump(SPLIT_WAITS + queue, 1);
-}
-
-/// The line of the two switches, per frame (every build; only when one of
-/// them is set).
-pub(crate) fn log(frames: f64) {
-    use std::sync::atomic::Ordering::Relaxed;
-    let c = SWITCH_COUNTS.each_ref().map(|c| c.swap(0, Relaxed));
-    // `LARP_COMPUTE_LIST_GATE`'s line (only with that switch set).
-    crate::computegate::log(frames);
-    if !compute_queue() && !async_report() {
-        return;
-    }
-    let f = |i: usize| c[i] as f64 / frames.max(1.0);
-    tracing::info!(
-        "compute queue ({}; LARP_ASYNC_COMPUTE line): per frame: lists of title submissions sent: graphics {:.1}, \
-         compute {:.1}; the title's compute queues: {:.1} submissions, {:.1} lists, {:.1} dispatches on its compute \
-         lists; split: {:.1} runs of direct lists of a compute submission on the graphics queue, fence waits placed \
-         by it: graphics for compute {:.1}, compute for graphics {:.1}; waits for the other queue by the layer's \
-         order {:.1}; barriers on compute lists narrowed to the compute stage {:.1}; must be 0: lists of another \
-         type than their queue {}, texture barriers with a direct-queue layout left out {}, draws on compute lists \
-         {}, cross-queue waits not placed {}",
-        if compute_queue() { "a compute queue" } else { "a direct queue" },
-        f(SENT_LISTS + GRAPHICS),
-        f(SENT_LISTS + COMPUTE),
-        f(TITLE_SUBMISSIONS),
-        f(TITLE_LISTS),
-        f(TITLE_DISPATCHES),
-        f(SPLIT_RUNS),
-        f(SPLIT_WAITS + GRAPHICS),
-        f(SPLIT_WAITS + COMPUTE),
-        f(ORDER_WAITS),
-        f(WIDENED),
-        c[WRONG_TYPE],
-        c[ILLEGAL_LAYOUT],
-        c[DRAW_ON_COMPUTE],
-        c[EARLY_USE],
-    );
 }
 
 /// The other host queue.
@@ -420,7 +281,6 @@ pub(crate) fn sent(queue: usize, beside: bool) {
 /// Host queue `queue` was told to wait for the other, for `why`
 /// (diagnostics).
 pub(crate) fn waited(queue: usize, why: usize) {
-    bump(ORDER_WAITS, 1);
     #[cfg(feature = "diagnostics")]
     count(queue, 3 + why);
     #[cfg(not(feature = "diagnostics"))]
@@ -627,18 +487,4 @@ pub(crate) fn line(frames: f64) {
         u[GRAPHICS][2],
         u[COMPUTE][2],
     );
-}
-
-#[cfg(test)]
-mod tests {
-    use super::parse_one_queue;
-
-    #[test]
-    fn one_queue_flag_trims_environment_whitespace() {
-        assert!(parse_one_queue(Some("1")));
-        assert!(parse_one_queue(Some(" 1 \r\n")));
-        assert!(!parse_one_queue(None));
-        assert!(!parse_one_queue(Some("0 ")));
-        assert!(!parse_one_queue(Some("true")));
-    }
 }

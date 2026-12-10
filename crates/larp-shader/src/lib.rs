@@ -14,8 +14,6 @@ pub mod gfx10;
 pub mod io;
 pub mod ir;
 pub mod native;
-mod tile_alloc;
-pub mod fold;
 pub mod resource;
 pub mod spill;
 pub mod structure;
@@ -79,7 +77,6 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/threading.rs"),
         include_str!("emit/validator.rs"),
         include_str!("emit/wave.rs"),
-        include_str!("fold.rs"),
         include_str!("gfx10/fields.rs"),
         include_str!("gfx10/mod.rs"),
         include_str!("gfx10/opcodes.rs"),
@@ -91,23 +88,19 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("resource.rs"),
         include_str!("spill.rs"),
         include_str!("structure.rs"),
-        include_str!("tile_alloc.rs"),
     ]
 }
 
 /// The switches the translation of a shader reads (`LARP_...`): part of
-/// what a kept translation was made with.
+/// what a kept translation was made with. The screen effect options
+/// (`LARP_DEPTH_OF_FIELD`, `LARP_VIGNETTE`, `LARP_DARK_EDGES` and their `F10`
+/// rows) are not among them: the translator reads none of them, `larp-gpu`'s
+/// `shader_cache` takes them from the settings and keys only the programs they change
+/// ([`emit::with_postfx_strips`]).
 pub const SWITCHES: &[&str] = &[
-    "LARP_TILE_ALLOC_PATCH",
-    "LARP_WAVE_FOLDED",
-    "LARP_WAVE_FOLDED_ONLY",
-    "LARP_WAVE_FOLDED_SKIP",
-    "LARP_BVH_FENCES",
-    "LARP_JOIN_EDGES",
-    "LARP_LOOP_EXIT",
-    "LARP_MAD64_CARRY_DWORDS",
+    "LARP_CLASSIFIER_UINT",
+    "LARP_F16_NATIVE",
     "LARP_INTERP_HIGH_HALF",
-    "LARP_LEGACY_MUL",
     "LARP_LOOP_REPORT",
     "LARP_MESH_EDGE_FLAGS",
     "LARP_RAW_TYPED_LOADS",
@@ -115,7 +108,6 @@ pub const SWITCHES: &[&str] = &[
     "LARP_MINMAX_NONZERO",
     "LARP_MOVREL_WATERFALL",
     "LARP_MESH_EXACT",
-    "LARP_NO_VIGNETTE",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
 ];

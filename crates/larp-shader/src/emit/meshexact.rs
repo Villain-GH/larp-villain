@@ -1,6 +1,5 @@
 //! `LARP_MESH_EXACT`: mesh programs tell the host their own vertex and
-//! primitive counts instead of the declared maxima (design:
-//! RESEARCH-MESH-EXPORT-6DEC section 6).
+//! primitive counts instead of the declared maxima.
 //!
 //! The console program sends its counts from thread 0 in one allocation
 //! request (`s_sendmsg` 9, `m0 = vertices | primitives << 12`), inside a
@@ -9,7 +8,7 @@
 //! two count values are made in the block before that branch, which every
 //! lane runs ([`plan`]): the call goes at that block's exit.
 //!
-//! Modes (unset, `0`: off, today's translation byte for byte):
+//! Modes (unset, `1`, `on`: live exact counts by default; `0`, `off`: off):
 //! - `report`: the maxima stay live; thread 0 of each group adds its counts
 //!   to the host's report buffer (`shader::mesh_report_slot`), the host
 //!   prints them (`larp-gpu`'s `meshreport`); programs are tallied by class
@@ -18,8 +17,8 @@
 //!   `unequal`), still with the maxima live, and at translation the exact
 //!   form is lowered as well and compared with the live one
 //!   (`shape_mismatch`).
-//! - `1`: live exact counts, no report buffer. A program without a plan
-//!   keeps the maxima, counted by reason.
+//! - `1` (default): live exact counts, no report buffer. A program without a
+//!   plan keeps the maxima, counted by reason.
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -56,22 +55,30 @@ impl MeshExact {
     }
 }
 
-/// The switch as set, and the value it was set to when that is none of
-/// the known ones (then off).
+/// The mode of a switch value (`None`: unset -> ON by default); the second is
+/// the value when it is none of the known ones (then off).
+fn parse(v: Option<&str>) -> (MeshExact, Option<String>) {
+    let Some(v) = v else {
+        return (MeshExact::Live, None);
+    };
+    let v = v.trim().to_ascii_lowercase();
+    match v.as_str() {
+        "0" | "off" => (MeshExact::Off, None),
+        "report" => (MeshExact::Report, None),
+        "verify" => (MeshExact::Verify, None),
+        "" | "1" | "on" => (MeshExact::Live, None),
+        _ => (MeshExact::Off, Some(v)),
+    }
+}
+
+/// The switch as set (ON by default unless `=0`/`=off`), and the value it was
+/// set to when that is none of the known ones (then off).
 pub fn mesh_exact_setting() -> (MeshExact, Option<&'static str>) {
     static SET: std::sync::OnceLock<(MeshExact, Option<&'static str>)> = std::sync::OnceLock::new();
     *SET.get_or_init(|| {
-        let Some(v) = std::env::var_os("LARP_MESH_EXACT") else {
-            return (MeshExact::Off, None);
-        };
-        let v = v.to_string_lossy().trim().to_ascii_lowercase();
-        match v.as_str() {
-            "" | "0" | "off" => (MeshExact::Off, None),
-            "report" => (MeshExact::Report, None),
-            "verify" => (MeshExact::Verify, None),
-            "1" | "on" => (MeshExact::Live, None),
-            _ => (MeshExact::Off, Some(Box::leak(v.into_boxed_str()))),
-        }
+        let v = std::env::var_os("LARP_MESH_EXACT");
+        let (mode, unknown) = parse(v.as_ref().map(|v| v.to_string_lossy()).as_deref());
+        (mode, unknown.map(|u| &*Box::leak(u.into_boxed_str())))
     })
 }
 
@@ -111,8 +118,8 @@ pub(super) struct Plan {
 
 const SHAPE: &str = "m0 shape";
 
-/// The count plan of mesh program `p` whose exports lie in `export_blocks`
-/// (section 6.1), or why there is none.
+/// The count plan of mesh program `p` whose exports lie in `export_blocks`,
+/// or why there is none.
 pub(super) fn plan(p: &Program, export_blocks: &HashSet<usize>, alloc_req: u16) -> Result<Plan, &'static str> {
     let requests: Vec<(usize, usize)> = p
         .blocks
@@ -201,7 +208,7 @@ pub(super) fn plan(p: &Program, export_blocks: &HashSet<usize>, alloc_req: u16) 
     }
     // D again from its own successors: a loop
     let mut again = vec![false; p.blocks.len()];
-    let mut stack: Vec<usize> = p.blocks[d].exit.successors();
+    let mut stack: Vec<usize> = p.blocks[d].exit.successors().to_vec();
     while let Some(b) = stack.pop() {
         if b == d {
             return Err("in a loop");
@@ -330,4 +337,22 @@ pub fn summary() -> Option<String> {
         ));
     }
     Some(line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MeshExact, parse};
+
+    #[test]
+    fn the_switch_parses_with_live_default() {
+        assert_eq!(parse(None).0, MeshExact::Live);
+        assert_eq!(parse(Some("0")).0, MeshExact::Off);
+        assert_eq!(parse(Some("off")).0, MeshExact::Off);
+        assert_eq!(parse(Some(" Report ")).0, MeshExact::Report);
+        assert_eq!(parse(Some("verify")).0, MeshExact::Verify);
+        assert_eq!(parse(Some("1")).0, MeshExact::Live);
+        let (mode, unknown) = parse(Some("yes"));
+        assert_eq!(mode, MeshExact::Off);
+        assert_eq!(unknown.as_deref(), Some("yes"));
+    }
 }

@@ -33,6 +33,17 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
     }
     replacements();
+    build_id();
+}
+
+/// Embeds `VODKA_BUILD_ID` (set by `scripts/build-release.ps1` to the commit
+/// and a per-build nonce; `dev` otherwise) as `BUILD_ID` in `main.rs`. The
+/// release script looks for that exact text in the executable it packages,
+/// so it cannot ship an executable left over from an earlier build.
+fn build_id() {
+    println!("cargo:rerun-if-env-changed=VODKA_BUILD_ID");
+    let id = std::env::var("VODKA_BUILD_ID").ok().filter(|v| !v.is_empty());
+    println!("cargo:rustc-env=VODKA_BUILD_ID={}", id.as_deref().unwrap_or("dev"));
 }
 
 /// A replacement's stage names and dxc's target profiles.
@@ -106,26 +117,19 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), Stri
 fn replacements() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
     let shaders = repo.join("shaders");
-    replacements_in(&shaders, &shaders.join("replace"), &repo.join("target").join("shader-replace"), true);
-    // vodka's replacements that this build's own set lacks (`shaders/replace-vodka`): compiled
-    // beside the set, never loaded by it. Copy one (its `.dxil`, `.views`, `.interface`) into
-    // `bin\shader-replace` to try it. A file that does not compile is only a warning.
-    replacements_in(&shaders, &shaders.join("replace-vodka"), &repo.join("target").join("shader-replace-vodka"), false);
-}
-
-fn replacements_in(shaders: &Path, sources: &Path, out: &Path, strict: bool) {
+    let sources = shaders.join("replace");
+    let out = repo.join("target").join("shader-replace");
     println!("cargo:rerun-if-changed={}", shaders.display());
     println!("cargo:rerun-if-changed={}", out.display());
     println!("cargo:rerun-if-env-changed=DXC");
-    println!("cargo:rerun-if-env-changed=DXC_6_10");
-    let Ok(entries) = std::fs::read_dir(sources) else {
+    let Ok(entries) = std::fs::read_dir(&sources) else {
         return;
     };
     let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     files.sort();
-    std::fs::create_dir_all(out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
+    std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
     let mut include = None;
-    newest_include(shaders, &mut include);
+    newest_include(&shaders, &mut include);
     let mut compiler: Option<PathBuf> = None;
     let mut failed: Vec<String> = Vec::new();
     for path in &files {
@@ -151,32 +155,11 @@ fn replacements_in(shaders: &Path, sources: &Path, out: &Path, strict: bool) {
             }
             continue;
         }
-        let fresh = |to: &Path| modified(to).is_some_and(|made| Some(made) >= from && Some(made) >= include);
         let to = out.join(format!("{name}.dxil"));
-        if !fresh(&to)
-            && let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile)
-        {
-            failed.push(e);
-        }
-        // A source that reads the hit triangle's corners from the structure is compiled again
-        // at shader model 6.10 into `6_10` (dxc 1.10 or newer, named in `DXC_6_10`).
-        if !std::fs::read_to_string(path).is_ok_and(|text| text.contains("CommittedTriangleObjectPositions")) {
+        if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
             continue;
         }
-        let at = out.join("6_10");
-        let to = at.join(format!("{name}.dxil"));
-        if fresh(&to) {
-            continue;
-        }
-        let Some(newer) = std::env::var_os("DXC_6_10").map(PathBuf::from) else {
-            let _ = std::fs::remove_file(&to);
-            println!("cargo:warning={name}: no shader model 6.10 compile (set DXC_6_10 to dxc 1.10 or newer)");
-            continue;
-        };
-        let made = std::fs::create_dir_all(&at)
-            .map_err(|e| e.to_string())
-            .and_then(|()| compile(&newer, path, &to, &profile.replace("_6_6", "_6_10")));
-        if let Err(e) = made {
+        if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile) {
             failed.push(e);
         }
     }

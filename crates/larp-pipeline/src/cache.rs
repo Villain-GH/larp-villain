@@ -49,8 +49,7 @@ impl Cache {
         let looking = larp_tracy::zone!("cache: look up");
         let key = CacheKey::new(converter, input);
         let path = self.path_for(&key);
-        // An empty file is what a crash can leave of a write: not an answer (larpcity/larp #4355).
-        let found = std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() > 0);
+        let found = path.is_file();
         drop(looking);
         if found {
             tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache: hit");
@@ -68,8 +67,7 @@ impl Cache {
             .write(true)
             .create_new(true)
             .open(&tmp)?;
-        // On disk before the name is given.
-        let written = file.write_all(&output).and_then(|()| file.sync_data());
+        let written = file.write_all(&output);
         drop(file);
         let published = written.and_then(|()| std::fs::rename(&tmp, &path));
         if published.is_err() {

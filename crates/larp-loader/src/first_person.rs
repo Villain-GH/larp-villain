@@ -106,9 +106,9 @@ const FIRST_PERSON: i32 = 2;
 /// The fourth distance's `+0xac`: a step to it or past it ends the three.
 const PAST_THREE: i32 = 3;
 
-/// Whether first person is on: it is, unless `LARP_FIRST_PERSON` is `0`, `false`, `no` or `off`.
+/// Whether `LARP_FIRST_PERSON` asks for it (`1`, `true`, `yes`, `on`).
 fn asked(value: Option<&str>) -> bool {
-    value.is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
 }
 
 /// FNV-1a, 64 bits.
@@ -327,10 +327,9 @@ mod tests {
 
     #[test]
     fn only_the_switch_asks_for_it() {
-        assert!(asked(None));
+        assert!(!asked(None));
         assert!(!asked(Some("0")));
-        assert!(!asked(Some(" Off ")));
-        assert!(asked(Some("")));
+        assert!(!asked(Some("")));
         assert!(asked(Some("1")));
         assert!(asked(Some(" On ")));
     }

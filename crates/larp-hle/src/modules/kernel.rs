@@ -237,8 +237,28 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
 /// the code and the caller, then exits on the host.
 pub extern "C" fn exit(code: i32) -> ! {
     tracing::info!(code, from = %host::callers(), "title: exits");
+    super::gameinput::shutdown();
     larp_gpu::pipeline::save_pipeline_cache();
     host::exit(code)
+}
+
+/// Saves compiled pipelines if the Windows console's default handler exits.
+pub fn save_pipelines_on_console_close() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetConsoleCtrlHandler(handler: Option<extern "system" fn(u32) -> i32>, add: i32) -> i32;
+    }
+
+    extern "system" fn on_console_event(event: u32) -> i32 {
+        // CTRL_C_EVENT, CTRL_BREAK_EVENT, or CTRL_CLOSE_EVENT.
+        if event <= 2 {
+            larp_gpu::pipeline::save_pipeline_cache();
+        }
+        0
+    }
+
+    // SAFETY: the handler has the Win32 callback ABI and static lifetime.
+    unsafe { SetConsoleCtrlHandler(Some(on_console_event), 1) };
 }
 
 /// The CRT's `abort` (also reached from `terminate`): logged like [`exit`].
@@ -320,6 +340,7 @@ extern "system" fn report_unhandled(info: *const c_void) -> i32 {
 pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 {
     if process as isize == -1 {
         tracing::info!(code, from = %host::callers(), "title: terminates the process");
+        super::gameinput::shutdown();
     }
     host::terminate_process(process, code)
 }

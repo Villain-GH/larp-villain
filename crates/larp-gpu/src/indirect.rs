@@ -25,9 +25,13 @@
 //! run empty, saturating without 32-bit wraparound so a list of thousands of
 //! garbage records cannot run for seconds either.
 //!
-//! shortcut: the bounds (2^24 vertices, 2^26 vertex instances, 65,535
-//! groups per dimension and 2^20 per dispatch, one-dimensional mesh
-//! dispatches, the budget) cut legitimate work beyond them; raise them if
+//! A draw record of 2^23 or more vertices or indices an instance, and a
+//! mesh record over 65,535 groups, is a slot the title has not filled (it
+//! leaves all ones there): such a record runs empty and charges nothing.
+//!
+//! shortcut: the bounds (below 2^23 vertices an instance, 2^26 vertex
+//! instances, 65,535 groups per dimension and 2^20 per dispatch,
+//! one-dimensional mesh dispatches, the budget) cut legitimate work beyond them; raise them if
 //! the title needs more.
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -49,7 +53,9 @@ cbuffer Record : register(b0) {
     uint args_offset;
     // Bit 0: a count buffer bounds the records. Bit 2: one dispatch,
     // written as SPLIT records of at most 65,535 groups in x each. Bit 3:
-    // the check below.
+    // the check below. Bit 4: zero-GS TOPO(19) DRAW expansion (3 -> 6
+    // vertices/rect). Bit 5: zero-GS TOPO(19) DRAW_INDEXED -> packed
+    // 16-byte DRAW expansion.
     uint has_count;
     // (In the check: the program's tag.)
     uint count_offset;
@@ -61,6 +67,8 @@ RWStructuredBuffer<uint> dst_args : register(u0);
 // records run empty.
 RWStructuredBuffer<uint> budget : register(u1);
 static const uint BUDGET = 1u << 27;
+// The vertices or indices an instance from which a draw record runs empty.
+static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
 static const uint SPLIT = 2;
@@ -72,8 +80,10 @@ static const uint SPLIT = 2;
 // budget was) every atomic crosses the bus on a card of its own.
 groupshared uint costs[64];
 groupshared uint fits[64];
+groupshared uint group_all_fit;
 groupshared uint largest_asked;
 groupshared uint all_asked;
+groupshared uint changed_count;
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint eff_count = records;
@@ -95,6 +105,38 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
         eff_count = 0;
     }
+    // Bits 4 and 5 (uniform across the dispatch): zero-GS TOPO(19)
+    // rectangle-list indirect argument expansion (3 vertices/rect -> 6
+    // triangle-list vertices/rect). No budget atomics or group sync.
+    if ((has_count & 48u) != 0) {
+        if ((has_count & 1u) != 0) {
+            eff_count = min(eff_count, count_buf[count_offset / 4u]);
+        }
+        if (id.x < eff_count) {
+            uint stride_words = stride / 4u;
+            uint src_at = (args_offset / 4u) + id.x * stride_words;
+            uint vcount = (src_args[src_at] / 3u) * 6u;
+            uint icount = src_args[src_at + 1u];
+            uint svert = (src_args[src_at + 2u] / 3u) * 6u;
+            if ((has_count & 32u) != 0) {
+                uint dst_at = id.x * 4u;
+                dst_args[dst_at] = vcount;
+                dst_args[dst_at + 1u] = icount;
+                dst_args[dst_at + 2u] = svert;
+                dst_args[dst_at + 3u] = src_args[src_at + 4u];
+            } else {
+                uint dst_at = id.x * stride_words;
+                dst_args[dst_at] = vcount;
+                dst_args[dst_at + 1u] = icount;
+                dst_args[dst_at + 2u] = svert;
+                dst_args[dst_at + 3u] = src_args[src_at + 3u];
+                for (uint off = 4u; off < stride_words; off += 1u) {
+                    dst_args[dst_at + off] = src_args[src_at + off];
+                }
+            }
+        }
+        return;
+    }
     bool split = (has_count & 4u) != 0;
     if ((has_count & 1u) != 0) {
         eff_count = min(eff_count, count_buf[count_offset / 4u]);
@@ -110,19 +152,31 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint asked = 0;
     uint2 draw_counts = uint2(0, 0);
     uint3 groups = uint3(0, 0, 0);
+    uint3 orig = uint3(0, 0, 0);
     if (gi == 0) {
         largest_asked = 0;
         all_asked = 0;
+        changed_count = 0;
+        group_all_fit = 0;
     }
     if (active && rkind <= 1) {
         // Draws: vertex or index count, then instances.
         uint2 want = uint2(src_args[src_at], src_args[src_at + 1u]);
-        uint count = min(want.x, 1u << 24);
+        orig = uint3(want.x, want.y, 0u);
+        // A record of MOST_DRAW vertices or indices an instance, or more, is
+        // no draw of the title's (a slot it has not filled): it runs empty
+        // and charges nothing (a window checker found 90 records of 2^24
+        // vertices in one list).
+        if (want.x >= MOST_DRAW) {
+            want = uint2(0, 0);
+        }
+        uint count = want.x;
         uint instances = min(want.y, (1u << 26) / max(count, 1u));
         cost = count * instances;
         draw_counts = uint2(count, instances);
     } else if (active && rkind == 2) {
         uint3 given = uint3(src_args[src_at], src_args[src_at + 1u], src_args[src_at + 2u]);
+        orig = given;
         uint3 g = min(given, uint3(65535u, 65535u, 65535u));
         // In parts: one dimension, and not the garbage of an argument
         // nothing wrote.
@@ -138,14 +192,22 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     } else if (active) {
         // Mesh dispatches: the console's are one-dimensional.
         uint3 g = uint3(src_args[src_at], src_args[src_at + 1u], src_args[src_at + 2u]);
+        orig = g;
+        // A record over the most a dispatch runs is a slot the title has
+        // not filled (all ones): empty, and not counted as asked either.
+        // As 65,535 groups, its meshlets would read through the garbage
+        // beside it, past every buffer.
+        if (g.x > 65535u) {
+            g = uint3(0, 0, 0);
+        }
         asked = g.x;
-        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
+        g = uint3(g.x, min(g.y, 1u), min(g.z, 1u));
         cost = g.x * g.y * g.z * 128u;
         groups = g;
     }
     costs[gi] = cost;
     GroupMemoryBarrierWithGroupSync();
-    if (active && rkind > 2) {
+    if (active && rkind > 2 && asked != 0) {
         // Diagnostics, in the budget buffer's next words (below): the
         // largest group count a mesh record asked for, and the groups
         // asked in all.
@@ -159,62 +221,90 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint first = id.x - gi;
     uint n = eff_count > first ? min(64u, eff_count - first) : 0u;
     if (gi == 0 && n > 0) {
-        // What the records charge, from `before` on, in lane order: a
-        // record that does not fit whole runs empty and takes the rest.
-        // Only the group's own records are walked.
-        uint before;
-        InterlockedOr(budget[0], 0, before);
-        while (before < BUDGET) {
-            uint next = before;
-            for (uint j = 0; j < n; j++) {
-                uint c = costs[j];
-                if (c > 0 && next < BUDGET) {
-                    next = (BUDGET - next <= c) ? BUDGET : (next + c);
+        // Pre-sum the group's cost once; when the whole group fits, retry CAS in O(1) (#1477).
+        uint total_cost = 0;
+        for (uint j = 0; j < n; j++) {
+            uint c = costs[j];
+            if (c > BUDGET - total_cost) {
+                total_cost = BUDGET + 1u;
+                break;
+            }
+            total_cost += c;
+        }
+        if (total_cost == 0) {
+            group_all_fit = 1u;
+        } else {
+            uint before;
+            InterlockedOr(budget[0], 0, before);
+            bool all_fit = false;
+            while (before < BUDGET) {
+                uint next;
+                if (total_cost <= BUDGET - before) {
+                    next = before + total_cost;
+                    all_fit = true;
+                } else {
+                    all_fit = false;
+                    next = before;
+                    for (uint j = 0; j < n; j++) {
+                        uint c = costs[j];
+                        if (c > 0 && next < BUDGET) {
+                            next = (BUDGET - next <= c) ? BUDGET : (next + c);
+                        }
+                    }
+                }
+                if (next == before) break;
+                uint prev;
+                InterlockedCompareExchange(budget[0], before, next, prev);
+                if (prev == before) break;
+                before = prev;
+            }
+            if (all_fit && before < BUDGET) {
+                group_all_fit = 1u;
+            } else {
+                uint at = before;
+                for (uint k = 0; k < n; k++) {
+                    uint c = costs[k];
+                    uint fit = 1;
+                    if (c > 0) {
+                        fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
+                        at = (at >= BUDGET || BUDGET - at <= c) ? BUDGET : (at + c);
+                    }
+                    fits[k] = fit;
                 }
             }
-            if (next == before) break;
-            uint prev;
-            InterlockedCompareExchange(budget[0], before, next, prev);
-            if (prev == before) break;
-            before = prev;
         }
-        uint at = before;
-        for (uint k = 0; k < n; k++) {
-            uint c = costs[k];
-            uint fit = 1;
-            if (c > 0) {
-                fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
-                at = (at >= BUDGET || BUDGET - at <= c) ? BUDGET : (at + c);
-            }
-            fits[k] = fit;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    bool over = active && group_all_fit == 0u && fits[gi] == 0u;
+    if (active) {
+        // Aggregate changed records in groupshared memory instead of per-thread global atomics (#1477).
+        bool changed;
+        if (rkind <= 1) {
+            uint2 out2 = over ? uint2(0, 0) : draw_counts;
+            changed = out2.x != orig.x || out2.y != orig.y;
+        } else {
+            uint3 out3 = over ? uint3(0, 0, 0) : groups;
+            changed = out3.x != orig.x || out3.y != orig.y || out3.z != orig.z;
+        }
+        if (changed) {
+            uint was;
+            InterlockedAdd(changed_count, 1u, was);
         }
     }
     GroupMemoryBarrierWithGroupSync();
     if (gi == 0 && n > 0) {
         uint was;
-        InterlockedMax(budget[1], largest_asked, was);
-        InterlockedAdd(budget[2], all_asked, was);
+        if (rkind > 2 && all_asked != 0) {
+            InterlockedMax(budget[1], largest_asked, was);
+            InterlockedAdd(budget[2], all_asked, was);
+        }
+        InterlockedAdd(budget[6], n, was);
+        if (changed_count != 0) {
+            InterlockedAdd(budget[5], changed_count, was);
+        }
     }
     if (!active) {
         return;
-    }
-    bool over = fits[gi] == 0;
-    {
-        // Diagnostics, budget words 5 and 6: the records whose counts
-        // leave here other than the title wrote them (5), all (6).
-        bool changed;
-        if (rkind <= 1) {
-            uint2 out2 = over ? uint2(0, 0) : draw_counts;
-            changed = out2.x != src_args[src_at] || out2.y != src_args[src_at + 1u];
-        } else {
-            uint3 out3 = over ? uint3(0, 0, 0) : groups;
-            changed = out3.x != src_args[src_at] || out3.y != src_args[src_at + 1u] || out3.z != src_args[src_at + 2u];
-        }
-        uint noted;
-        InterlockedAdd(budget[6], 1u, noted);
-        if (changed) {
-            InterlockedAdd(budget[5], 1u, noted);
-        }
     }
     if (rkind <= 1) {
         if (over) {
@@ -285,139 +375,7 @@ fn make() -> windows::core::Result<Clamp> {
 }
 
 fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
-    match guarded_source() {
-        Some(source) => make_from(device, &source),
-        None => make_from(device, SOURCE),
-    }
-}
-
-/// `LARP_INDIRECT_GUARD`: unset or `0`, off (the clamp's source exactly as
-/// before); `report`, records from slots the title has not filled (all
-/// ones) are counted but run as before; `1`, they are counted and run
-/// empty. Ported from the newer public source tree (GPL-3.0-or-later), its
-/// `indirect.rs` (`MOST_DRAW`, the mesh test): a draw record of 2^23 or
-/// more vertices or indices an instance, or a mesh record over 65,535
-/// groups, is no record of the title's. Ours otherwise runs them clamped
-/// (2^24 vertices; 65,535 mesh groups that read through the garbage beside
-/// them).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Guard {
-    Off,
-    Report,
-    Live,
-}
-
-/// The mode of [`Guard`], read once; an unknown value is said once (off).
-pub(crate) fn guard_mode() -> Guard {
-    static MODE: std::sync::OnceLock<Guard> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| {
-        let Some(v) = std::env::var_os("LARP_INDIRECT_GUARD") else { return Guard::Off };
-        let mode = match v.to_str() {
-            Some("report") => Guard::Report,
-            Some("1") => Guard::Live,
-            Some("0") | Some("") => Guard::Off,
-            _ => {
-                tracing::warn!(value = ?v, "LARP_INDIRECT_GUARD: not report, 1 or 0; off");
-                Guard::Off
-            }
-        };
-        if mode != Guard::Off {
-            tracing::info!(
-                "indirect guard (LARP_INDIRECT_GUARD={}): draw records of 2^23 or more vertices an instance and mesh records \
-                 over 65,535 groups (unfilled slots) {}; a line each second that saw one",
-                if mode == Guard::Live { "1" } else { "report" },
-                if mode == Guard::Live { "run empty" } else { "are counted, and run as before" },
-            );
-        }
-        mode
-    })
-}
-
-/// Records the guard found since the last frame line (from the lists'
-/// budget words 3 and 4, a run late, read where words 5 and 6 are): draw
-/// records, mesh records. Zero with the guard off.
-pub(crate) static GUARD_SEEN: [std::sync::atomic::AtomicU64; 2] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-
-/// [`GUARD_SEEN`] since the start, for the line.
-static GUARD_TOTAL: [std::sync::atomic::AtomicU64; 2] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-
-/// The frame line's guard part (every second): taken and said when the
-/// second saw a record, with the guard on.
-pub(crate) fn guard_line(frames: f64) {
-    use std::sync::atomic::Ordering;
-    let mode = guard_mode();
-    if mode == Guard::Off {
-        return;
-    }
-    let seen = GUARD_SEEN.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
-    if seen == [0, 0] {
-        return;
-    }
-    let total = [0, 1].map(|i| GUARD_TOTAL[i].fetch_add(seen[i], Ordering::Relaxed) + seen[i]);
-    tracing::info!(
-        "indirect guard (LARP_INDIRECT_GUARD={}): unfilled records {} per frame: draws {:.1}, mesh {:.1} (since start: \
-         draws {}, mesh {})",
-        if mode == Guard::Live { "1" } else { "report" },
-        if mode == Guard::Live { "run empty" } else { "that would be rejected" },
-        seen[0] as f64 / frames.max(1.0),
-        seen[1] as f64 / frames.max(1.0),
-        total[0],
-        total[1],
-    );
-}
-
-/// The clamp's source with the guard (budget word 3 counts draw records,
-/// word 4 mesh records; live, they run empty), or None with it off: then
-/// [`SOURCE`] as it is.
-fn guarded_source() -> Option<String> {
-    let mode = guard_mode();
-    if mode == Guard::Off {
-        return None;
-    }
-    let live = if mode == Guard::Live { "true" } else { "false" };
-    let draw_at = "        uint count = min(want.x, 1u << 24);\n";
-    let draw_with = "        // LARP_INDIRECT_GUARD: a record of MOST_DRAW vertices or indices an\n\
-        \x20       // instance, or more, is a slot the title has not filled.\n\
-        \x20       if (want.x >= MOST_DRAW) {\n\
-        \x20           uint guard_was;\n\
-        \x20           InterlockedAdd(budget[3], 1u, guard_was);\n\
-        \x20           if (GUARD_LIVE) {\n\
-        \x20               want = uint2(0, 0);\n\
-        \x20           }\n\
-        \x20       }\n\
-        \x20       uint count = min(want.x, 1u << 24);\n";
-    let mesh_at = "        asked = g.x;\n        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));\n";
-    let mesh_with = "        // LARP_INDIRECT_GUARD: over the most a dispatch runs is a slot the\n\
-        \x20       // title has not filled (all ones): live, empty and not counted as asked.\n\
-        \x20       if (g.x > 65535u) {\n\
-        \x20           uint guard_was;\n\
-        \x20           InterlockedAdd(budget[4], 1u, guard_was);\n\
-        \x20           if (GUARD_LIVE) {\n\
-        \x20               g = uint3(0, 0, 0);\n\
-        \x20           }\n\
-        \x20       }\n\
-        \x20       asked = g.x;\n\
-        \x20       g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));\n";
-    let consts_at = "static const uint GROUPS = 1u << 20;\n";
-    let consts_with = format!(
-        "static const uint GROUPS = 1u << 20;\nstatic const uint MOST_DRAW = 1u << 23;\nstatic const bool GUARD_LIVE = {live};\n"
-    );
-    // Line ends as the source file has them (a checkout may give CRLF).
-    let crlf = SOURCE.contains("\r\n");
-    let fix = |s: &str| if crlf { s.replace('\n', "\r\n") } else { s.to_owned() };
-    let (draw_at, mesh_at, consts_at) = (fix(draw_at), fix(mesh_at), fix(consts_at));
-    if [&draw_at, &mesh_at, &consts_at].iter().any(|at| SOURCE.matches(at.as_str()).count() != 1) {
-        tracing::warn!("indirect guard: the clamp's source did not have the places it goes; guard off");
-        return None;
-    }
-    Some(
-        SOURCE
-            .replace(&consts_at, &fix(&consts_with))
-            .replace(&draw_at, &fix(draw_with))
-            .replace(&mesh_at, &fix(mesh_with)),
-    )
+    make_from(device, SOURCE)
 }
 
 /// The clamp compiled from `source`.
@@ -543,6 +501,46 @@ const IN_PARTS: u32 = 4;
 /// The check of a record executed as made ([`record_check`]).
 #[cfg(feature = "diagnostics")]
 const CHECK: u32 = 8;
+/// Zero-GS `TOPO(19)` indirect `DRAW` expansion (`3 -> 6` vertices per rect).
+const RECT_EXPAND_DRAW: u32 = 16;
+/// Zero-GS `TOPO(19)` indirect `DRAW_INDEXED` -> packed 16-byte `DRAW` expansion.
+const RECT_EXPAND_INDEXED: u32 = 32;
+
+/// Scales a console `TOPO(19)` (`RECTANGLES`) vertex/index count or start offset
+/// (3 vertices per rectangle) to a host `TRIANGLELIST` count (6 vertices per
+/// rectangle, 2 triangles).
+pub(crate) fn expand_rect_vertices(count: u32) -> u32 {
+    (count / 3).saturating_mul(6)
+}
+
+/// Records, in `list`, a fast zero-GS compute pass that expands `TOPO(19)`
+/// indirect `DRAW` (`kind == 0`) or `DRAW_INDEXED` (`kind == 1`) argument
+/// records (`3 -> 6` vertices per rectangle) into device-local scratch memory
+/// followed by [`crate::barriers::Wait::ClampAfter`]. Returns the scratch
+/// buffer, byte offset, and resulting `DRAW` record stride.
+pub(crate) fn expand_rect_draw(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    kind: u32,
+    stride: u32,
+    records: u32,
+) -> Option<(ID3D12Resource, u64, u32)> {
+    let (how, dst_stride) = match kind {
+        0 => (RECT_EXPAND_DRAW, stride),
+        1 => (RECT_EXPAND_INDEXED, 16),
+        _ => return None,
+    };
+    let spec = (kind, stride, records);
+    validate_layout(spec, src.1, count.map(|(_, off)| off))?;
+    if records == 0 {
+        return Some((src.0.clone(), src.1, dst_stride));
+    }
+    let (c, budget) = (clamp()?, list.budget()?);
+    let dst_bytes = u64::from(dst_stride).checked_mul(u64::from(records))?;
+    let (dst, at) = list.indirect_slot(dst_bytes)?;
+    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, how).then_some((dst, at, dst_stride))
+}
 
 /// Why an indirect dispatch of a program with a group base is executed as
 /// the title made it, not in parts ([`bounded`]): what keeps its record at
@@ -705,6 +703,7 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
     }
     list.note_op(|| "check (ours, the group counts of a record executed as made by its count's bound)".to_owned());
     let constants = [2u32, 12, 1, args_offset, CHECK, tag];
+    list.note_gpu_work();
     // SAFETY: an open list; our root signature and pipeline; the record's
     // buffer and the list's budget words, live. Nothing is written but the
     // budget's words 7 and 8, by atomics.
@@ -749,7 +748,8 @@ fn clamp_into_at(
 ) -> bool {
     let recorded = record_clamp_at(c, &list.list, (dst, at), budget, src, count, spec, how);
     if recorded {
-        crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
+        list.note_gpu_work();
+        crate::barriers::clamp_after(list, dst);
     }
     recorded
 }
@@ -850,5 +850,63 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
             l.SetComputeRootUnorderedAccessView(3, dst_gpu);
             l.Dispatch(records.div_ceil(64), 1, 1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expand_rect_vertices_scales_three_to_six() {
+        assert_eq!(expand_rect_vertices(0), 0);
+        assert_eq!(expand_rect_vertices(1), 0);
+        assert_eq!(expand_rect_vertices(2), 0);
+        assert_eq!(expand_rect_vertices(3), 6);
+        assert_eq!(expand_rect_vertices(6), 12);
+        assert_eq!(expand_rect_vertices(9), 18);
+        assert_eq!(expand_rect_vertices(300), 600);
+        assert_eq!(expand_rect_vertices(u32::MAX), u32::MAX);
+    }
+
+    #[test]
+    fn validate_layout_accepts_draw_and_indexed_rect_expand() {
+        assert_eq!(validate_layout((0, 16, 4), 0, None), Some(64));
+        assert_eq!(validate_layout((1, 20, 4), 4, Some(8)), Some(80));
+        assert_eq!(validate_layout((0, 12, 1), 0, None), None);
+        assert_eq!(validate_layout((1, 16, 1), 0, None), None);
+        assert_eq!(validate_layout((0, 16, 1), 2, None), None);
+        assert_eq!(validate_layout((0, 16, 1), 0, Some(2)), None);
+    }
+
+    #[test]
+    fn indirect_clamp_source_compiles_with_rect_expand() {
+        let mut code: Option<ID3DBlob> = None;
+        let mut errors: Option<ID3DBlob> = None;
+        // SAFETY: static HLSL source and entry strings live through the call.
+        let res = unsafe {
+            D3DCompile(
+                SOURCE.as_ptr().cast(),
+                SOURCE.len(),
+                s!("clamp"),
+                None,
+                None,
+                s!("main"),
+                s!("cs_5_1"),
+                0,
+                0,
+                &mut code,
+                Some(&mut errors),
+            )
+        };
+        if let Err(e) = res {
+            let msg = errors.map(|b| {
+                // SAFETY: valid D3DBlob memory.
+                let slice = unsafe { std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize()) };
+                String::from_utf8_lossy(slice).into_owned()
+            });
+            panic!("indirect SOURCE failed to compile ({e}): {msg:?}");
+        }
+        assert!(code.is_some());
     }
 }

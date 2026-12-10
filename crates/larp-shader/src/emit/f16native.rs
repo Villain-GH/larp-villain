@@ -1,53 +1,23 @@
 //! `LARP_F16_NATIVE`: the console's 16-bit float results, narrowed from the
 //! f32 the lowering computes them in, by a shorter sequence that gives the
-//! same bits as the emulation (`Lower::f16_bits`) for every input.
+//! same bits as the emulation (`Lower::f16_emulated`) for every input.
 //!
 //! What the emulation costs: 43 operations per narrowing (round to nearest
 //! even; 27 toward zero), most of them the path of results below the
 //! smallest normal half (a variable shift with a sticky bit and a tie test),
 //! and the infinity, overflow and NaN selects.
 //!
-//! Why not the host's own 16-bit conversion (`fptrunc` to `half`, SM 6.2
-//! native 16-bit types): nothing in D3D fixes how it rounds. The translator
-//! already found the legacy conversion (`f32tof16`) rounding toward zero on
-//! NVIDIA, AMD and WARP where the console rounds to nearest even; whether
-//! half denormals survive and which NaN comes out are not fixed either. So a
-//! bare native conversion cannot be shown bit-identical for every input, and
-//! is not emitted (see `LARP-BUILD-NOTES.md`, 6 Dec, for what would prove it
-//! on the card). The short form below uses only operations whose result D3D
-//! fixes exactly: integer arithmetic, bit casts, `Round_ne` / `Round_z` (to
-//! an integer, exact by definition) and `fptoui` of an integer-valued float
-//! under 2^11. It needs no device feature beyond what every translation
-//! already needs (SM 6.6).
+//! The short form uses only operations whose result D3D fixes exactly:
+//! integer arithmetic, bit casts, `Round_ne` / `Round_z` (to an integer,
+//! exact by definition) and `fptoui` of an integer-valued float under 2^11.
+//! It needs no device feature beyond SM 6.6. (When VODKA's `FAST_FP` path is
+//! active, `Lower::f16_bits` keeps its 1-op `legacyF32ToF16` fast path.)
 //!
-//! The short form, on `a` = |x| bits:
-//! - normal halves: as the emulation, `(a - 0x3800_0000 + 0xFFF + lsb) >> 13`
-//!   (toward zero: `(a - 0x3800_0000) >> 13`), an overflow to infinity
-//!   (toward zero: to 0x7BFF, infinity itself kept);
-//! - below the smallest normal half (a < 0x3880_0000): `fptoui(round(f))`,
-//!   with `f` the float whose bits are `a + 0x0C00_0000`: |x| * 2^24 exactly
-//!   (the exponent field moved up by 24, never past 136), rounded to an integer
-//!   as the mode says; that integer is the half's bits (1024 is the smallest
-//!   normal half, 0x400, which is right). An f32 denormal gives a value under
-//!   2^-102 there, so 0, as the emulation's flush;
-//! - NaN: the emulation's own NaN (the payload's top 10 bits, quieted);
-//! - the sign or'ed back.
-//!
-//! Results that are already a half (`exact`: max, min, med3, max3, min3,
-//! floor, ceil, trunc, rndne, with no output modifier; clamp keeps them one)
-//! skip the rounding: `(a - 0x3800_0000) >> 13`, and `fptoui(f)` without the
-//! round. These equal the emulation for every f32 that is a half, an
-//! infinity or a NaN; the f32 those operations give is always one of these
-//! (D3D: min/max return an operand, the rounding operations are exact).
-//!
-//! Modes (unset, `0`, `off`: today's translation byte for byte):
-//! - `report`: translation unchanged; every narrowing the lowering emits is
-//!   counted by its producing operation, per program and in total
-//!   ([`summary`], [`program_lines`]). Not part of the shader cache's key: a
-//!   run served from the cache translates nothing and counts nothing; the
-//!   full count comes from `larp translate` over the pipeline cache's shaders.
-//! - `1`: the short form at every narrowing; the same counts. Part of the
-//!   cache's key (`larp-gpu` `shader_cache::build`), with this value only.
+//! Modes (unset, `1`, `on`: short exact form by default; `0`, `off`: 43-op emulation):
+//! - `report`: emulation unchanged; every narrowing the lowering emits is
+//!   counted by its producing operation, per program and in total.
+//! - `1` (default): the short exact form (19–24 ops) at every non-`FAST_FP`
+//!   narrowing; the same counts.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
@@ -75,17 +45,17 @@ impl F16Native {
     }
 }
 
-/// The mode of a switch value (`None`: unset); the second is the value
-/// when it is none of the known ones (then off).
+/// The mode of a switch value (`None`: unset -> ON by default); the second is
+/// the value when it is none of the known ones (then off).
 fn parse(v: Option<&str>) -> (F16Native, Option<String>) {
     let Some(v) = v else {
-        return (F16Native::Off, None);
+        return (F16Native::Live, None);
     };
     let v = v.trim().to_ascii_lowercase();
     match v.as_str() {
-        "" | "0" | "off" => (F16Native::Off, None),
+        "0" | "off" => (F16Native::Off, None),
         "report" => (F16Native::Report, None),
-        "1" | "on" => (F16Native::Live, None),
+        "" | "1" | "on" => (F16Native::Live, None),
         _ => (F16Native::Off, Some(v)),
     }
 }
@@ -442,9 +412,10 @@ mod tests {
     use super::{F16Native, parse};
 
     #[test]
-    fn the_switch_parses_or_stays_off() {
-        assert_eq!(parse(None).0, F16Native::Off);
+    fn the_switch_parses_with_live_default() {
+        assert_eq!(parse(None).0, F16Native::Live);
         assert_eq!(parse(Some("0")).0, F16Native::Off);
+        assert_eq!(parse(Some("off")).0, F16Native::Off);
         assert_eq!(parse(Some(" Report ")).0, F16Native::Report);
         assert_eq!(parse(Some("1")).0, F16Native::Live);
         let (mode, unknown) = parse(Some("yes"));

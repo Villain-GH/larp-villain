@@ -10,7 +10,12 @@ export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$root/target}
 export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link
 export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-C target-cpu=x86-64-v3 -Clink-arg=/winsysroot:$sdk"
 export CC_x86_64_pc_windows_msvc=clang-cl CXX_x86_64_pc_windows_msvc=clang-cl AR_x86_64_pc_windows_msvc=llvm-lib
-export CFLAGS_x86_64_pc_windows_msvc="--target=x86_64-pc-windows-msvc -Wno-unused-command-line-argument -fuse-ld=lld-link /winsysroot$sdk"
+# libopus (VODKA's third-party/opus-1.5.2) includes <Intsafe.h>, which the SDK spells intsafe.h: on a case-sensitive file
+# system a folder of our own holds that spelling. -march=x86-64-v3: libopus's SSE4.1/AVX2 files, which clang-cl takes the
+# MSVC way (no per-file flags); the program needs x86-64-v3 anyway.
+shim=$CARGO_TARGET_DIR/case-shim; mkdir -p "$shim"
+for h in "$sdk"/Windows\ Kits/10/Include/*/shared/intsafe.h; do [ -f "$h" ] && ln -sfn "$h" "$shim/Intsafe.h"; done
+export CFLAGS_x86_64_pc_windows_msvc="--target=x86_64-pc-windows-msvc -Wno-unused-command-line-argument -fuse-ld=lld-link /winsysroot$sdk -march=x86-64-v3 -imsvc $shim"
 export CXXFLAGS_x86_64_pc_windows_msvc="$CFLAGS_x86_64_pc_windows_msvc"
 
 # The replacement shaders are compiled at build time with dxc. Use the one DXC names, else one on the

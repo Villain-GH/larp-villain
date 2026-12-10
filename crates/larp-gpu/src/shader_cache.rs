@@ -5,7 +5,9 @@
 //! (`larp_shader::emit::rules_for`), so a changed translator never serves
 //! an old translation, one that did not change keeps its translations
 //! through a rebuild, and a rule by hash edited, added or removed translates
-//! again only the programs it applies to. Entries go through
+//! again only the programs it applies to. The screen effects the screen effect
+//! options leave out of a program are part of its key too, and only of the
+//! keys of the programs they change ([`postfx_key`]). Entries go through
 //! `larp-pipeline`'s content-addressed cache, which writes them
 //! atomically; an entry that does not read back is translated again.
 //!
@@ -41,12 +43,123 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
+/// Probes the host D3D12 device so view-heap limits and host wave width
+/// match `larp run` before offline cache warming (`prepare-shaders`).
+pub fn prepare_host_for_cache() {
+    let _ = crate::host::host();
+    crate::descriptor::host::probe_view_limit();
+}
+
+/// Translates `container` through the disk shader cache using the exact same
+/// cache key as `larp run`.
+pub fn warm_container(container: &[u8]) -> Result<HostShader, String> {
+    host_shader(container)
+}
+
+/// Shaders found in the disk cache and newly translated during this process.
+pub fn stats() -> (u64, u64) {
+    counts()
+}
+
 /// What identifies this translator: the BLAKE3 of its sources
 /// (`larp_shader::sources`: the rules by hash are not among them, each
 /// program's key takes its own, [`cached`]), of this file (the entries' encoding), of
 /// the package version, and of the translation settings it runs with (the loop limit, the view heap's null slot and the
 /// end of the title's slots there, the clean-up passes, and every
 /// `LARP_` switch a translation reads, `larp_shader::SWITCHES`).
+/// Feeds a Rust source file into `hash` with comments (`//...`, `/*...*/`) and
+/// inconsequential whitespace stripped so comment-only edits never invalidate
+/// the translated shader cache.
+fn hash_source_normalized(hash: &mut blake3::Hasher, source: &str) {
+    let bytes = source.as_bytes();
+    let mut norm = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut in_str = false;
+    let mut in_char = false;
+    let mut block_depth = 0usize;
+    let mut last_ws = true;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if block_depth > 0 {
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                i += 2;
+            } else if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                block_depth -= 1;
+                i += 2;
+                if block_depth == 0 && !last_ws {
+                    norm.push(b' ');
+                    last_ws = true;
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_str {
+            norm.push(b);
+            if b == b'\\' && i + 1 < bytes.len() {
+                norm.push(bytes[i + 1]);
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            last_ws = false;
+            i += 1;
+            continue;
+        }
+        if in_char {
+            norm.push(b);
+            if b == b'\\' && i + 1 < bytes.len() {
+                norm.push(bytes[i + 1]);
+                i += 2;
+                continue;
+            }
+            if b == b'\'' {
+                in_char = false;
+            }
+            last_ws = false;
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            block_depth = 1;
+            i += 2;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            if !last_ws {
+                norm.push(b' ');
+                last_ws = true;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+        } else if b == b'\'' && i + 2 < bytes.len() && (bytes[i + 1] == b'\\' || bytes[i + 2] == b'\'') {
+            in_char = true;
+        }
+        norm.push(b);
+        last_ws = false;
+        i += 1;
+    }
+    while norm.last() == Some(&b' ') {
+        norm.pop();
+    }
+    hash.update(&(norm.len() as u64).to_le_bytes());
+    hash.update(&norm);
+}
+
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
@@ -59,10 +172,8 @@ fn build() -> &'static [u8; 32] {
         }
         let mut hash = blake3::Hasher::new();
         for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
-            hash.update(&(source.len() as u64).to_le_bytes());
-            hash.update(source.as_bytes());
+            hash_source_normalized(&mut hash, source);
         }
-        hash.update(env!("CARGO_PKG_VERSION").as_bytes());
         hash.update(&limit.to_le_bytes());
         // So are the view heap's null slot (it differs by host GPU) and the
         // null slot that ends the title's slots there (it follows from the
@@ -72,15 +183,14 @@ fn build() -> &'static [u8; 32] {
         hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
         hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
         // And whether the host runs waves of 32 (wave64 programs are made
-        // for them then): known once the host is made, as it is now.
+        // for them then) plus its reported max wave size for wave-bound folds:
+        // known once the host is made, as it is now.
         hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
-        // And the switches whose default is the card's maker.
-        hash.update(&[
-            u8::from(larp_shader::emit::bvh_fences()),
-            u8::from(larp_shader::emit::loop_exit()),
-            u8::from(larp_shader::emit::join_edges()),
-            u8::from(larp_shader::emit::mad64_carry_dwords()),
-        ]);
+        hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
+        hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
+        // And whether the host is NVIDIA's, whose graphics stages read user
+        // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
+        hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
@@ -91,11 +201,6 @@ fn build() -> &'static [u8; 32] {
                 hash.update(value.as_encoded_bytes());
             }
             hash.update(&[0]);
-        }
-        // `LARP_F16_NATIVE` only when it changes the DXIL (`1`): unset and `report` emit
-        // the same translations, so they share a key (it is not in `SWITCHES`).
-        if larp_shader::emit::f16_native_live() {
-            hash.update(b"LARP_F16_NATIVE=1\0");
         }
         // And which clean-up passes ran over the translated code.
         hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
@@ -123,13 +228,11 @@ fn translation(
     id: &'static str,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    interp_report_start();
-    vignette_report_start();
-    f16_report_start();
-    // The screen effects left out of this program ([`postfx_strips`], from vodka and Darner):
-    // set around the translation itself, so every way to it (a cache miss, the retry of an
-    // entry that does not read back, no cache) on whatever thread asks for it translates with
-    // them; and part of the key of this program's entry alone ([`postfx_key`]).
+    // The screen effects left out of this program ([`postfx_strips`]): set around the
+    // translation itself, so every way to it (a cache miss, the retry of an entry that does
+    // not read back, no cache) on whatever thread asks for it (a pipeline worker, the prewarm
+    // of earlier runs' pipelines, a title thread) translates with them; and part of the key
+    // of this program's entry alone ([`postfx_key`]).
     let strips = postfx_strips(container);
     let translate = |c: &[u8]| larp_shader::emit::with_postfx_strips(strips, || translate(c));
     let out = match CACHE.get() {
@@ -151,32 +254,89 @@ fn translation(
     out
 }
 
-/// The screen effects left out, read once at the first translation, from the F10 rows
-/// (`depth_of_field`, `dark_edges`, `heat_haze`: `LARP_NO_DEPTH_OF_FIELD`, `LARP_NO_DARK_EDGES`,
-/// `LARP_NO_HEAT_HAZE` = 1) or vodka's names (`LARP_DEPTH_OF_FIELD`, `LARP_DARK_EDGES`,
-/// `LARP_HEAT_HAZE` = 0), and said then when any is. The composite's vignette is not here: GIMZZY's
-/// `LARP_NO_VIGNETTE` (`larp_shader::emit::no_vignette`) does that. The translator reads none of
-/// them, so they are not in `larp_shader::SWITCHES`: only the programs they change get keys of
-/// their own ([`postfx_key`]).
+/// Whether each screen effect is kept, as the settings asked ([`ask_depth_of_field`],
+/// [`ask_vignette`], [`ask_dark_edges`], [`ask_heat_haze`]); kept unless asked otherwise.
+static KEEP_DEPTH_OF_FIELD: AtomicBool = AtomicBool::new(true);
+static KEEP_VIGNETTE: AtomicBool = AtomicBool::new(true);
+static KEEP_DARK_EDGES: AtomicBool = AtomicBool::new(true);
+static KEEP_HEAT_HAZE: AtomicBool = AtomicBool::new(true);
+
+/// The screen effects left out, as they were asked at the first translation ([`postfx_asked`]).
+static ASKED: OnceLock<Strips> = OnceLock::new();
+
+/// Keeps the title's depth of field (`kept`) or leaves it out of the programs that work out a
+/// circle of confusion (the `F10` `depth_of_field` row, `LARP_DEPTH_OF_FIELD`). Given by
+/// `larp_hle::settings` when it loads, before the title runs: read once, at the first
+/// translation, so a later ask changes nothing until the next start.
+pub fn ask_depth_of_field(kept: bool) {
+    ask(&KEEP_DEPTH_OF_FIELD, kept, "depth_of_field", |s| s.dof);
+}
+
+/// Keeps the vignette of the title's final composite (`kept`) or leaves it out (the `F10`
+/// `vignette` row, `LARP_VIGNETTE`); as [`ask_depth_of_field`].
+pub fn ask_vignette(kept: bool) {
+    ask(&KEEP_VIGNETTE, kept, "vignette", |s| s.vignette);
+}
+
+/// Keeps the screen gradient behind the dark screen edges (`kept`) or leaves it out of the
+/// composite and of the local-exposure grid together (the `F10` `dark_edges` row,
+/// `LARP_DARK_EDGES`); as [`ask_depth_of_field`].
+pub fn ask_dark_edges(kept: bool) {
+    ask(&KEEP_DARK_EDGES, kept, "dark_edges", |s| s.gradient);
+}
+
+/// Keeps the heat-haze shimmer distortion (`kept`) or takes the built-in zero-heat-haze skip
+/// path in `PS_EarlyComposite_HeatHaze_*` and `CS_*ApplyDiffusionInScattering_HeatHaze` (the
+/// `F10` `heat_haze` row, `LARP_HEAT_HAZE`); as [`ask_depth_of_field`].
+pub fn ask_heat_haze(kept: bool) {
+    ask(&KEEP_HEAT_HAZE, kept, "heat_haze", |s| s.heat_haze);
+}
+
+fn ask(keep: &AtomicBool, kept: bool, row: &str, left_out: fn(Strips) -> bool) {
+    keep.store(kept, Ordering::Relaxed);
+    if let Some(&asked) = ASKED.get()
+        && left_out(asked) == kept
+    {
+        tracing::warn!(
+            row,
+            kept,
+            "screen effects: asked after the first translation, it takes effect at the next start"
+        );
+    }
+}
+
+/// The strips for the screen effects kept or not.
+fn strips_of(depth_of_field: bool, vignette: bool, dark_edges: bool, heat_haze: bool) -> Strips {
+    Strips {
+        vignette: !vignette,
+        gradient: !dark_edges,
+        dof: !depth_of_field,
+        heat_haze: !heat_haze,
+    }
+}
+
+/// The screen effects left out, read once at the first translation (the settings ask before
+/// the title runs, [`ask_depth_of_field`]) and said then when any is. Ported from Darner's
+/// `darner-gpu` `shader_cache` (GPL-3.0-or-later, release v2026.12.04.01). The translator reads
+/// none of them, so they are not in `larp_shader::SWITCHES`: only the programs they change get
+/// keys of their own ([`postfx_key`]).
 fn postfx_asked() -> Strips {
-    static ASKED: OnceLock<Strips> = OnceLock::new();
     *ASKED.get_or_init(|| {
-        let left_out = |no: &str, keep: &str| {
-            std::env::var(no).is_ok_and(|v| v.trim() == "1") || std::env::var(keep).is_ok_and(|v| v.trim() == "0")
-        };
-        let asked = Strips {
-            vignette: false,
-            gradient: left_out("LARP_NO_DARK_EDGES", "LARP_DARK_EDGES"),
-            dof: left_out("LARP_NO_DEPTH_OF_FIELD", "LARP_DEPTH_OF_FIELD"),
-            heat_haze: left_out("LARP_NO_HEAT_HAZE", "LARP_HEAT_HAZE"),
-        };
+        let asked = strips_of(
+            KEEP_DEPTH_OF_FIELD.load(Ordering::Relaxed),
+            KEEP_VIGNETTE.load(Ordering::Relaxed),
+            KEEP_DARK_EDGES.load(Ordering::Relaxed),
+            KEEP_HEAT_HAZE.load(Ordering::Relaxed),
+        );
         if asked.any() {
             tracing::info!(
                 depth_of_field = !asked.dof,
+                vignette = !asked.vignette,
                 dark_edges = !asked.gradient,
                 heat_haze = !asked.heat_haze,
-                "screen effects left out (F10 depth_of_field / dark_edges / heat_haze): the programs \
-                 they change are translated without them"
+                "screen effects left out (F10 depth_of_field / vignette / dark_edges / heat_haze, \
+                 LARP_DEPTH_OF_FIELD / LARP_VIGNETTE / LARP_DARK_EDGES / LARP_HEAT_HAZE = 0): \
+                 the programs they change are translated without them"
             );
         }
         asked
@@ -229,144 +389,6 @@ fn stripped(container: &[u8], id: &'static str, strips: Strips, out: &Result<Hos
         ),
         Ok(_) => tracing::debug!(hash, entry = id, ?strips, "screen effects left out of this program"),
     }
-}
-
-/// `LARP_INTERP_HIGH_HALF` (`report` or `1`): the translation tally
-/// (`larp_shader::emit::interp_high_half_summary`) every 20 s while it
-/// changes, and at exit. Started at the first translation asked for, once;
-/// off: nothing (an unknown value said once).
-fn interp_report_start() {
-    static STARTED: AtomicBool = AtomicBool::new(false);
-    if STARTED.load(Ordering::Relaxed) || STARTED.swap(true, Ordering::Relaxed) {
-        return;
-    }
-    let (mode, unknown) = larp_shader::emit::interp_high_half_setting();
-    if let Some(v) = unknown {
-        tracing::warn!(value = v, "LARP_INTERP_HIGH_HALF: not report, 1 or 0; off");
-    }
-    if mode == larp_shader::emit::InterpHigh::Off {
-        return;
-    }
-    tracing::info!(
-        "interp high half (LARP_INTERP_HIGH_HALF={}): f16 pixel interpolations counted at translation{}; a line every \
-         20 s while it changes, and at exit",
-        mode.name(),
-        if mode == larp_shader::emit::InterpHigh::Live { " and written into the half op_sel[3] names" } else { "" }
-    );
-    crate::stall::on_exit(|| interp_report_line(true));
-    let spawned = std::thread::Builder::new().name("larp-interp-report".into()).spawn(|| {
-        loop {
-            std::thread::sleep(std::time::Duration::from_secs(20));
-            interp_report_line(false);
-        }
-    });
-    if let Err(e) = spawned {
-        tracing::warn!(error = %e, "interp high half: the report thread was not started (line at exit only)");
-    }
-}
-
-/// The interp tally's line: when it changed since the last, or at exit.
-fn interp_report_line(exit: bool) {
-    static LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-    let Some(line) = larp_shader::emit::interp_high_half_summary() else { return };
-    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if exit {
-        tracing::info!("{line} (at exit)");
-    } else if last.as_ref() != Some(&line) {
-        tracing::info!("{line}");
-    }
-    *last = Some(line);
-}
-
-/// `LARP_F16_NATIVE` (`report` or `1`): the narrowing tally
-/// (`larp_shader::emit::f16_native_summary`) every 20 s while it changes,
-/// and at exit. Started at the first translation asked for, once; off:
-/// nothing (an unknown value said once). Counts only programs translated
-/// in this process: with `report` the cache key is the one of the switch
-/// unset, so a warm cache translates (and counts) nothing; the full count
-/// is `larp translate` over the pipeline cache's shaders.
-fn f16_report_start() {
-    static STARTED: AtomicBool = AtomicBool::new(false);
-    if STARTED.load(Ordering::Relaxed) || STARTED.swap(true, Ordering::Relaxed) {
-        return;
-    }
-    let (mode, unknown) = larp_shader::emit::f16_native_setting();
-    if let Some(v) = unknown {
-        tracing::warn!(value = v, "LARP_F16_NATIVE: not report, 1 or 0; off");
-    }
-    if mode == larp_shader::emit::F16Native::Off {
-        return;
-    }
-    tracing::info!(
-        "f16 narrowing (LARP_F16_NATIVE={}): 16-bit float narrowings counted at translation{}; a line every 20 s while it changes, and at exit (programs served from the shader cache are not counted)",
-        mode.name(),
-        if mode == larp_shader::emit::F16Native::Live { ", emitted in the short exact form" } else { ", output unchanged" }
-    );
-    crate::stall::on_exit(|| f16_report_line(true));
-    let spawned = std::thread::Builder::new().name("larp-f16-report".into()).spawn(|| {
-        loop {
-            std::thread::sleep(std::time::Duration::from_secs(20));
-            f16_report_line(false);
-        }
-    });
-    if let Err(e) = spawned {
-        tracing::warn!(error = %e, "f16 narrowing: the report thread was not started (line at exit only)");
-    }
-}
-
-/// The f16 tally's line: when it changed since the last, or at exit.
-fn f16_report_line(exit: bool) {
-    static LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-    let Some(line) = larp_shader::emit::f16_native_summary() else { return };
-    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if exit {
-        tracing::info!("{line} (at exit)");
-    } else if last.as_ref() != Some(&line) {
-        tracing::info!("{line}");
-    }
-    *last = Some(line);
-}
-
-/// `LARP_NO_VIGNETTE=1`: which listed composite programs were matched and
-/// patched this run, and how many listed ones were never seen
-/// (`larp_shader::emit::no_vignette_summary`): a line when that changes
-/// (checked every 20 s) and at exit. Started at the first translation asked
-/// for, once; off: nothing.
-fn vignette_report_start() {
-    static STARTED: AtomicBool = AtomicBool::new(false);
-    if STARTED.load(Ordering::Relaxed) || STARTED.swap(true, Ordering::Relaxed) {
-        return;
-    }
-    if !larp_shader::emit::no_vignette() {
-        return;
-    }
-    tracing::info!(
-        "no vignette (LARP_NO_VIGNETTE=1): the composite pass's edge darkening is left out of 12 listed programs; \
-         a line when the matched set changes, and at exit"
-    );
-    crate::stall::on_exit(|| vignette_report_line(true));
-    let spawned = std::thread::Builder::new().name("larp-vignette-report".into()).spawn(|| {
-        loop {
-            std::thread::sleep(std::time::Duration::from_secs(20));
-            vignette_report_line(false);
-        }
-    });
-    if let Err(e) = spawned {
-        tracing::warn!(error = %e, "no vignette: the report thread was not started (line at exit only)");
-    }
-}
-
-/// The vignette line: when it changed since the last, or at exit.
-fn vignette_report_line(exit: bool) {
-    static LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-    let Some(line) = larp_shader::emit::no_vignette_summary() else { return };
-    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if exit {
-        tracing::info!("{line} (at exit)");
-    } else if last.as_ref() != Some(&line) {
-        tracing::info!("{line}");
-    }
-    *last = Some(line);
 }
 
 /// The cache entry's converter: the build, host wave mode, diagnostics mark,
@@ -659,4 +681,47 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         constant_reads,
         slot_views,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_stripped_program_gets_a_key_of_its_own() {
+        let none = Strips::default();
+        // Nothing left out: the key part is the rules' own, as before the strips existed.
+        assert_eq!(postfx_key([7; 32], none), [7; 32]);
+        assert_eq!(postfx_key([0; 32], none), [0; 32]);
+        let keys = [
+            postfx_key([7; 32], Strips { vignette: true, ..none }),
+            postfx_key([7; 32], Strips { gradient: true, ..none }),
+            postfx_key([7; 32], Strips { dof: true, ..none }),
+            postfx_key([7; 32], Strips { heat_haze: true, ..none }),
+            postfx_key([7; 32], Strips { vignette: true, gradient: true, ..none }),
+            postfx_key([7; 32], Strips { vignette: true, gradient: true, dof: true, heat_haze: true }),
+        ];
+        for (n, key) in keys.iter().enumerate() {
+            assert_ne!(*key, [7; 32]);
+            assert!(keys[n + 1..].iter().all(|other| other != key));
+        }
+        // And of the rules too.
+        assert_ne!(postfx_key([8; 32], Strips { vignette: true, ..none }), keys[0]);
+    }
+
+    #[test]
+    fn each_effect_left_out_is_its_own_strip() {
+        let none = Strips::default();
+        // Every effect kept, as by default: nothing is left out.
+        assert_eq!(strips_of(true, true, true, true), none);
+        assert!(!strips_of(true, true, true, true).any());
+        assert_eq!(strips_of(false, true, true, true), Strips { dof: true, ..none });
+        assert_eq!(strips_of(true, false, true, true), Strips { vignette: true, ..none });
+        assert_eq!(strips_of(true, true, false, true), Strips { gradient: true, ..none });
+        assert_eq!(strips_of(true, true, true, false), Strips { heat_haze: true, ..none });
+        assert_eq!(
+            strips_of(false, false, false, false),
+            Strips { vignette: true, gradient: true, dof: true, heat_haze: true }
+        );
+    }
 }

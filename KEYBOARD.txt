@@ -1,4 +1,4 @@
-MOUSE AND KEYBOARD (on by default; LARP_KEYBOARD=0 turns it off). Text from the GIMZZY larp build (GIMZZY, GPL-3.0-or-later).
+MOUSE AND KEYBOARD (on by default; LARP_MNK=0 turns it off; F10 > Controls remaps the keys). Text from the GIMZZY larp build (GIMZZY, GPL-3.0-or-later); VODKA adds H headlights, G quick throw, X camera shoulder, RMB drive-by aim, wheel weapon switch (README: "Native PC Keyboard & Mouse Controls").
 
 Move                 W A S D
 Camera               mouse

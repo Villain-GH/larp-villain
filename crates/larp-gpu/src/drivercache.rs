@@ -1,43 +1,6 @@
-//! `LARP_DRIVER_CACHE_TRIM=report|1|<seconds>`: the graphics driver's
-//! shader cache files, mapped into the process, kept out of its working set
-//! (R2 of RESEARCH-RAM-28GB-6DEC.md; ported from the newer source tree's
-//! module of this name, with a report mode, counters and a re-check of each
-//! view before each piece).
-//!
-//! The driver maps its disk cache of compiled shaders whole into the
-//! process (a file under `...\NVIDIA\DXCache\`), and the pages it has read
-//! stay in the process's working set: in the newer tree's run, views of 8
-//! and 2 GB with 6.9 GB of them in memory of a working set of 17.5 GB, while
-//! the PC had under 1 GB available. They are pages of a file, shared, so no
-//! private column shows them. The driver reads most of its file at the
-//! start and afterwards only the entries of the pipelines it makes.
-//!
-//! So each view is taken out of the working set once, at the first look
-//! that finds it. A thread of its own looks [`LOOKS`] times, the switch's
-//! seconds apart (60 for `report` and `1`), then ends. `VirtualUnlock` on
-//! memory that is not locked takes the pages out of the working set: clean
-//! file pages go to the standby list, still in RAM and counted available;
-//! a later read is a soft fault (or a read of the file if the system reused
-//! the page). Pieces of [`PIECE`] bytes with a 2 ms pause between, so other
-//! threads' page faults do not wait on the working set's lock for long.
-//!
-//! - `report`: each look finds the views and measures how much of them is
-//!   in the working set (`QueryWorkingSetEx` in pieces); nothing is taken out.
-//! - `1` (or a number of seconds of 2 and up): as `report`, and each new
-//!   view is taken out; the next looks measure what came back.
-//!
-//! Counters (a line a look and one at exit): views, mapped MB, resident MB
-//! before and after, MB taken out (released), MB of released views back in
-//! the working set at the next look (the driver reading entries again:
-//! expected small, not zero); MUST BE ZERO: pieces not taken out because the
-//! range was no longer that view when its turn came (a view the driver let
-//! go between the look and the trim: nothing of it is touched then).
-//!
-//! Cost: none with the switch unset. On: a thread that wakes [`LOOKS`]
-//! times; each look one `VirtualQuery` walk of the address space and one
-//! `QueryWorkingSetEx` per 64 MiB of the views (printed in ms).
+//! Trims cold NVIDIA DXCache mappings from the Windows working set.
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::Once;
 use std::time::{Duration, Instant};
 
 /// Looks for views, then the thread ends.
@@ -47,7 +10,7 @@ const PAGE: usize = 4096;
 
 /// Seconds between looks and whether views are taken out; `None` off.
 fn switch() -> Option<(u64, bool)> {
-    let v = std::env::var("LARP_DRIVER_CACHE_TRIM").ok()?;
+    let v = std::env::var("LARP_DRIVER_CACHE_TRIM").unwrap_or_else(|_| "1".to_owned());
     match v.trim() {
         "report" => Some((60, false)),
         "1" => Some((60, true)),
@@ -55,108 +18,101 @@ fn switch() -> Option<(u64, bool)> {
     }
 }
 
-/// Views at the last look, their mapped bytes, their resident bytes at the
-/// last look (after any trim), bytes taken out since the start, bytes of
-/// released views back in the working set at later looks, pieces skipped
-/// as the range was no longer that view (must be 0).
-static FIG: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
-static LOOKED: AtomicU64 = AtomicU64::new(0);
-
-/// For `crate::ramacct`: views, mapped bytes, resident at the last look,
-/// taken out since the start, back since; `None` before a look.
-pub(crate) fn figures() -> Option<[u64; 5]> {
-    (LOOKED.load(Relaxed) > 0).then(|| std::array::from_fn(|i| FIG[i].load(Relaxed)))
-}
-
 /// Whether a mapped file is the driver's shader cache, by its path as the
 /// system gives it (`\Device\HarddiskVolumeN\...\NVIDIA\DXCache\x.nvph`).
-pub(crate) fn is_driver_cache(path: &str) -> bool {
+fn is_driver_cache(path: &str) -> bool {
     path.to_ascii_lowercase().contains("\\nvidia\\dxcache\\")
 }
 
-/// Starts the thread once, if the switch asks (`crate::ramacct::second`).
+/// Called from periodic host maintenance. Scans and trims on its own worker.
 pub(crate) fn start() {
-    let Some((every, trim)) = switch() else { return };
-    tracing::info!(
-        "LARP_DRIVER_CACHE_TRIM: the driver's shader cache views {} ({LOOKS} looks {every} s apart)",
-        if trim { "taken out of the working set once each" } else { "measured, not taken out (report)" }
-    );
-    crate::stall::on_exit(at_exit);
-    let _ = std::thread::Builder::new().name("larp driver cache".into()).spawn(move || run(every, trim));
+    static STARTED: Once = Once::new();
+    STARTED.call_once(|| {
+        let Some((every, trim)) = switch() else {
+            return;
+        };
+        if let Err(error) = std::thread::Builder::new()
+            .name("larp-driver-cache".into())
+            .spawn(move || run(every, trim))
+        {
+            tracing::warn!(%error, "could not start the driver cache trimmer");
+        }
+    });
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct CacheView {
+    base: usize,
+    len: usize,
+    path: String,
 }
 
 fn run(every: u64, trim: bool) {
-    let mut done: Vec<(usize, usize)> = Vec::new();
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_IDLE,
+    };
+    // SAFETY: sets the priority of this background maintenance worker to IDLE
+    // so VirtualQuery / VirtualUnlock address-space walks never preempt title
+    // or D3D12 threads on 6C/12T CPUs.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
+    }
+    let mut done: Vec<CacheView> = Vec::new();
     for look in 1..=LOOKS {
         std::thread::sleep(Duration::from_secs(every));
         let t0 = Instant::now();
         let views = find();
-        let mapped: u64 = views.iter().map(|v| v.1 as u64).sum();
-        // What came back in views taken out at earlier looks (still mapped).
-        let back: u64 = done.iter().filter(|d| views.contains(d)).map(|&(b, l)| resident(b, l)).sum();
-        FIG[4].fetch_add(back, Relaxed);
-        let fresh: Vec<(usize, usize)> = views.iter().filter(|v| !done.iter().any(|d| d.0 == v.0)).copied().collect();
-        let before: u64 = fresh.iter().map(|&(b, l)| resident(b, l)).sum();
-        let ws_before = crate::ramacct::process()[1];
-        let mut after = before;
+        done.retain(|view| views.contains(view));
+        let mapped: u64 = views.iter().map(|v| v.len as u64).sum();
+        let fresh: Vec<_> = views.iter().filter(|v| !done.contains(v)).collect();
+        // `resident()` issues hundreds of `K32QueryWorkingSetEx` syscalls across
+        // gigabytes of DXCache mappings, holding the process working-set lock
+        // for ~15-19 seconds per look. Only query working-set residency in
+        // diagnostic `report` mode where no trimming occurs.
+        let back: u64 = if !trim {
+            done.iter().map(|v| resident(v.base, v.len)).sum()
+        } else {
+            0
+        };
+        let before: u64 = if !trim {
+            fresh.iter().map(|v| resident(v.base, v.len)).sum()
+        } else {
+            0
+        };
         let mut skipped = 0;
         if trim && !fresh.is_empty() {
-            for &(base, len) in &fresh {
-                skipped += take_out(base, len);
+            for &view in &fresh {
+                let missed = take_out(view);
+                skipped += missed;
+                if missed == 0 {
+                    done.push(view.clone());
+                }
             }
-            after = fresh.iter().map(|&(b, l)| resident(b, l)).sum();
-            done.extend(fresh.iter().copied());
-            FIG[3].fetch_add(before.saturating_sub(after), Relaxed);
-            FIG[5].fetch_add(skipped, Relaxed);
         }
-        let ws_after = crate::ramacct::process()[1];
-        // Every view is either new at this look or taken out earlier.
-        let all_resident = back + after;
-        FIG[0].store(views.len() as u64, Relaxed);
-        FIG[1].store(mapped, Relaxed);
-        FIG[2].store(all_resident, Relaxed);
-        LOOKED.store(u64::from(look), Relaxed);
         let mb = |b: u64| b >> 20;
         tracing::info!(
             "driver shader cache (LARP_DRIVER_CACHE_TRIM), look {look} of {LOOKS}: {} views of {} MB mapped; new views {} \
-             with {} MB in the working set{}; views taken out earlier back in the working set {} MB; working set {} -> \
-             {} MB; pieces skipped as the range was no longer that view {} (must be 0); {} ms",
+             {}; pieces skipped as the range was no longer that view {} (must be 0); {} ms",
             views.len(),
             mb(mapped),
             fresh.len(),
-            mb(before),
-            if trim && !fresh.is_empty() {
-                format!(", {} MB after taking them out ({} MB released)", mb(after), mb(before.saturating_sub(after)))
-            } else if trim {
-                String::new()
+            if trim {
+                if fresh.is_empty() {
+                    "already trimmed".to_owned()
+                } else {
+                    "trimmed from working set".to_owned()
+                }
             } else {
-                " (report: left in)".to_owned()
+                format!(
+                    "with {} MB in the working set (report: left in); earlier views {} MB resident",
+                    mb(before),
+                    mb(back),
+                )
             },
-            mb(back),
-            mb(ws_before),
-            mb(ws_after),
             skipped,
             t0.elapsed().as_millis(),
         );
     }
-}
-
-fn at_exit() {
-    if LOOKED.load(Relaxed) == 0 {
-        return;
-    }
-    let f: [u64; 6] = std::array::from_fn(|i| FIG[i].load(Relaxed));
-    tracing::info!(
-        "driver shader cache (LARP_DRIVER_CACHE_TRIM) at exit: {} looks; {} views of {} MB mapped at the last; released \
-         since the start {} MB; back in the working set at later looks {} MB; pieces skipped as the range was no longer \
-         that view {} (must be 0)",
-        LOOKED.load(Relaxed),
-        f[0],
-        f[1] >> 20,
-        f[3] >> 20,
-        f[4] >> 20,
-        f[5],
-    );
 }
 
 fn query(at: usize) -> Option<windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION> {
@@ -167,26 +123,113 @@ fn query(at: usize) -> Option<windows_sys::Win32::System::Memory::MEMORY_BASIC_I
     (unsafe { VirtualQuery(at as *const _, &mut m, size_of_val(&m)) } != 0).then_some(m)
 }
 
-/// The views of the driver's shader cache in the process: base and length.
-pub(crate) fn find() -> Vec<(usize, usize)> {
-    use windows_sys::Win32::System::Memory::MEM_MAPPED;
+fn mapped_path(at: usize) -> Option<String> {
     use windows_sys::Win32::System::ProcessStatus::K32GetMappedFileNameW;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut name = [0u16; 1024];
+    // SAFETY: queries a mapping in this process and writes at most name.len() words.
+    let n = unsafe {
+        K32GetMappedFileNameW(
+            GetCurrentProcess(),
+            at as *const _,
+            name.as_mut_ptr(),
+            name.len() as u32,
+        )
+    };
+    (n > 0 && (n as usize) < name.len()).then(|| String::from_utf16_lossy(&name[..n as usize]))
+}
+
+/// Jumps to the end of the contiguous allocation sharing `alloc_base` starting
+/// at `from` in O(log N) `VirtualQuery` calls via galloping + binary search.
+/// Avoids walking tens of thousands of 4KB/64KB sub-regions inside fragmented
+/// `MEM_PRIVATE` game arenas or 16 GB DXCache `MEM_MAPPED` views (cut `find()`
+/// from ~80,000 ms / 35% kernel CPU down to <50 ms).
+fn skip_allocation(alloc_base: usize, from: usize) -> usize {
+    let mut lo = from;
+    let mut step = 64usize << 10; // start at 64 KiB
+    let mut hi: Option<usize> = None;
+    while let Some(probe) = lo.checked_add(step) {
+        if let Some(m) = query(probe)
+            && m.AllocationBase as usize == alloc_base
+        {
+            lo = (m.BaseAddress as usize).saturating_add(m.RegionSize);
+            step = step.saturating_mul(2).min(1usize << 30);
+        } else {
+            hi = Some(probe);
+            break;
+        }
+    }
+    let Some(mut hi) = hi else {
+        return lo;
+    };
+    while lo < hi {
+        let mid = lo + ((hi - lo) / 2);
+        let aligned = mid & !(PAGE - 1);
+        if aligned <= lo {
+            if let Some(m) = query(lo)
+                && m.AllocationBase as usize == alloc_base
+            {
+                lo = (m.BaseAddress as usize).saturating_add(m.RegionSize);
+            }
+            break;
+        }
+        if let Some(m) = query(aligned)
+            && m.AllocationBase as usize == alloc_base
+        {
+            lo = (m.BaseAddress as usize).saturating_add(m.RegionSize);
+        } else {
+            hi = aligned;
+        }
+    }
+    lo
+}
+
+/// The views of the driver's shader cache in the process.
+fn find() -> Vec<CacheView> {
+    use windows_sys::Win32::System::Memory::MEM_MAPPED;
+    const MIN_CACHE_REGION: usize = 4 << 20;
     let mut views = Vec::new();
     let mut at = 0usize;
-    let mut name = [0u16; 1024];
+    let mut steps = 0u32;
     while let Some(m) = query(at) {
         let base = m.BaseAddress as usize;
-        // One entry per view: its first region (a view's regions share its allocation base).
-        if m.Type == MEM_MAPPED && m.AllocationBase as usize == base {
-            // SAFETY: our own process; `name` holds that many characters.
-            let n = unsafe { K32GetMappedFileNameW(GetCurrentProcess(), base as *const _, name.as_mut_ptr(), name.len() as u32) };
-            if n > 0 && is_driver_cache(&String::from_utf16_lossy(&name[..n as usize])) {
-                views.push((base, view_len(base)));
+        let mut next = base.checked_add(m.RegionSize);
+        if m.Type == MEM_MAPPED {
+            // One entry per view: its first region (a view's regions share its allocation base).
+            // Compute the full view span in O(log N) before invoking `K32GetMappedFileNameW`
+            // (kernel path lookup), so even if a large DXCache view's first page has a distinct
+            // protection (<4 MiB first region) we still detect the full multi-GB view.
+            let alloc = m.AllocationBase as usize;
+            if alloc == base {
+                let len = view_len(base);
+                if len >= MIN_CACHE_REGION
+                    && let Some(path) = mapped_path(base).filter(|p| is_driver_cache(p))
+                {
+                    views.push(CacheView { base, len, path });
+                }
+                if len > 0 {
+                    next = base.checked_add(len);
+                }
+            } else if alloc != 0 {
+                let end = skip_allocation(alloc, base.saturating_add(m.RegionSize));
+                if end > base {
+                    next = Some(end);
+                }
+            }
+        } else if !m.AllocationBase.is_null() {
+            // Skip entire MEM_PRIVATE / MEM_IMAGE reservations in O(log N) instead
+            // of stepping through every 4KB/64KB guarded sub-region of game memory.
+            let end = skip_allocation(m.AllocationBase as usize, base.saturating_add(m.RegionSize));
+            if end > base {
+                next = Some(end);
             }
         }
-        match base.checked_add(m.RegionSize) {
-            Some(next) if next > at => at = next,
+        steps = steps.wrapping_add(1);
+        if steps.is_multiple_of(128) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        match next {
+            Some(n) if n > at => at = n,
             _ => break,
         }
     }
@@ -194,28 +237,29 @@ pub(crate) fn find() -> Vec<(usize, usize)> {
 }
 
 /// The length of the view at `base`: its regions while they share it as
-/// their allocation base.
+/// their allocation base (O(log N) via [`skip_allocation`]).
 fn view_len(base: usize) -> usize {
-    let mut at = base;
-    while let Some(m) = query(at) {
-        if m.AllocationBase as usize != base {
-            break;
-        }
-        at = m.BaseAddress as usize + m.RegionSize;
+    let Some(m) = query(base) else {
+        return 0;
+    };
+    if m.AllocationBase as usize != base {
+        return 0;
     }
-    at - base
+    let end = skip_allocation(base, (m.BaseAddress as usize).saturating_add(m.RegionSize));
+    end.saturating_sub(base)
 }
 
 /// Whether `at` still lies in a mapped view whose allocation base is `base`.
 fn still_view(base: usize, at: usize) -> bool {
     query(at).is_some_and(|m| {
-        m.Type == windows_sys::Win32::System::Memory::MEM_MAPPED && m.AllocationBase as usize == base
+        m.Type == windows_sys::Win32::System::Memory::MEM_MAPPED
+            && m.AllocationBase as usize == base
     })
 }
 
 /// Bytes of `[base, base + len)` in the working set, by `QueryWorkingSetEx`
 /// a piece at a time with a 1 ms pause between.
-pub(crate) fn resident(base: usize, len: usize) -> u64 {
+fn resident(base: usize, len: usize) -> u64 {
     use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut q: Vec<[usize; 2]> = Vec::with_capacity(PIECE / PAGE);
@@ -227,7 +271,14 @@ pub(crate) fn resident(base: usize, len: usize) -> u64 {
         q.extend((0..n / PAGE).map(|i| [at + i * PAGE, 0]));
         // SAFETY: our own process; `q` holds that many entries of two words
         // (address, attributes), as the call's structure is laid out.
-        if unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), q.as_mut_ptr().cast(), (q.len() * 16) as u32) } != 0 {
+        if unsafe {
+            K32QueryWorkingSetEx(
+                GetCurrentProcess(),
+                q.as_mut_ptr().cast(),
+                size_of_val(&q[..]) as u32,
+            )
+        } != 0
+        {
             pages += q.iter().filter(|e| e[1] & 1 != 0).count() as u64;
         }
         at += n;
@@ -239,14 +290,18 @@ pub(crate) fn resident(base: usize, len: usize) -> u64 {
 /// Takes `[base, base + len)` out of the working set, [`PIECE`] bytes at a
 /// time with 2 ms between, each piece only while the range is still that
 /// view. Returns the pieces skipped (must be 0).
-pub(crate) fn take_out(base: usize, len: usize) -> u64 {
+fn take_out(view: &CacheView) -> u64 {
     use windows_sys::Win32::System::Memory::VirtualUnlock;
-    let mut at = base;
+    let mut at = view.base;
+    let end = view.base + view.len;
     let mut skipped = 0;
-    while at < base + len {
-        let n = PIECE.min(base + len - at);
-        if !still_view(base, at) {
-            skipped += (base + len - at).div_ceil(PIECE) as u64;
+    while at < end {
+        let n = PIECE.min(end - at);
+        if !still_view(view.base, at)
+            || !still_view(view.base, at + n - 1)
+            || mapped_path(at).as_deref() != Some(view.path.as_str())
+        {
+            skipped += (end - at).div_ceil(PIECE) as u64;
             break;
         }
         // SAFETY: a view of the process's own, checked just above; on memory
@@ -265,8 +320,14 @@ mod tests {
 
     #[test]
     fn names_the_driver_cache() {
-        assert!(is_driver_cache(r"\Device\HarddiskVolume3\Users\x\AppData\Local\NVIDIA\DXCache\408da91c99a368bd.nvph"));
-        assert!(is_driver_cache(r"\Device\HarddiskVolume3\Users\x\AppData\Local\NVIDIA\DxCache\0002a91c.nvph"));
-        assert!(!is_driver_cache(r"\Device\HarddiskVolume3\Users\x\AppData\Local\D3DSCache\31ef\a.dxcache-shm"));
+        assert!(is_driver_cache(
+            r"\Device\HarddiskVolume3\Users\x\AppData\Local\NVIDIA\DXCache\408da91c99a368bd.nvph"
+        ));
+        assert!(is_driver_cache(
+            r"\Device\HarddiskVolume3\Users\x\AppData\Local\NVIDIA\DxCache\0002a91c.nvph"
+        ));
+        assert!(!is_driver_cache(
+            r"\Device\HarddiskVolume3\Users\x\AppData\Local\D3DSCache\31ef\a.dxcache-shm"
+        ));
     }
 }

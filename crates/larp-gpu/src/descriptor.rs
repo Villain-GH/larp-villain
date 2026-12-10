@@ -10,13 +10,9 @@
 use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, Table, This, guid};
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
-pub(crate) mod bound;
 pub(crate) mod host;
 mod setnames;
 pub(crate) mod stage;
-/// `LARP_VIEW_PADDING=report|verify|1`: placed views' padding words zeroed
-/// before their shape is named ([`shape_of`]).
-mod viewpad;
 
 /// Offline translation as on a host whose view heap ends in the null slot
 /// `null_slot`: the translator gets the two clamps the game sets from its
@@ -139,6 +135,13 @@ const VIEWS_KIND: u32 = 0;
 const SAMPLERS: u32 = 1;
 const SHADER_VISIBLE: u32 = 1;
 
+#[cfg(test)]
+pub(crate) fn test_view_heap() -> Box<Heap> {
+    Box::new(Heap { object: Object::new(&FUNCTIONS),
+        desc: HeapDesc { kind: VIEWS_KIND, count: 32, flags: SHADER_VISIBLE, nodes: 0 },
+        start: 0, memory: None, host: Default::default(), pending: Default::default() })
+}
+
 /// Shader-visible heaps by address range, for mirroring descriptor writes:
 /// start, end, heap. Changed when a heap is made or dropped, and held by
 /// [`release_dynamic`] over its use of one.
@@ -176,9 +179,9 @@ fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
     Some((heap, heap.index(handle)?))
 }
 
-/// Makes the host descriptor for what the title wrote at `handle`, if it
-/// is in a shader-visible heap.
-fn mirror(handle: u64, by: host::By) {
+/// Runs `f` on `handle`'s host heap slot once materialized, or queues `index`
+/// in `pending` for replay on first bind when `heap.host` is not yet created.
+fn with_host_or_pending(handle: u64, f: impl FnOnce(&host::HostHeap, u32)) {
     let Some((heap, index)) = shader_slot(handle) else {
         return;
     };
@@ -187,7 +190,7 @@ fn mirror(handle: u64, by: host::By) {
     // over the waiting writes is not taken.
     if let Some(host) = heap.host.get() {
         if let Some(host) = host {
-            host.mirror_by(index, handle, by);
+            f(host, index);
         }
         return;
     }
@@ -197,10 +200,18 @@ fn mirror(handle: u64, by: host::By) {
         Some(host) => {
             drop(pending);
             if let Some(host) = host {
-                host.mirror_by(index, handle, by);
+                f(host, index);
             }
         }
     }
+}
+
+/// Makes the host descriptor for what the title wrote at `handle`, if it
+/// is in a shader-visible heap.
+fn mirror(handle: u64, by: host::By) {
+    with_host_or_pending(handle, |host, index| {
+        let _ = host.mirror_by(index, handle, by);
+    });
 }
 
 /// Makes the host slot for the record at `handle` now, inside a
@@ -266,12 +277,7 @@ pub(crate) fn view_slot_returning(handle: u64) {
 /// since; a submission's drain: a slot that shows a loaded handle whose
 /// levels it sent), as `by` makes it.
 pub(crate) fn remake(handle: u64, by: host::By) {
-    let Some((heap, index)) = shader_slot(handle) else {
-        return;
-    };
-    if let Some(Some(host)) = heap.host.get() {
-        host.remake(index, handle, by);
-    }
+    with_host_or_pending(handle, |host, index| host.remake(index, handle, by));
 }
 
 /// The title address of the top level that the structure view at `handle`
@@ -321,6 +327,12 @@ impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         shader_heaps_change(|heaps| heaps.retain(|&(_, _, h)| h != at));
+        // Both caches are keyed by the HostHeap's address, which a later
+        // Box<Heap> may reuse. Drop them before this heap's fields go.
+        if let Some(Some(host)) = self.host.get() {
+            crate::draw::forget_heap(host);
+            crate::memory::forget_heap(host);
+        }
     }
 }
 
@@ -338,7 +350,7 @@ pub(crate) extern "system" fn increment_size(_: This, kind: u32) -> u32 {
 /// What our render target views hold: the resource and the view
 /// description, turned into a host view when a command uses them.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RtvRecord {
     tag: u32,
     described: u32,
@@ -411,7 +423,6 @@ pub(crate) extern "system" fn create_rtv(
         resource,
         desc: described.copied().unwrap_or_default(),
     };
-    crate::titlewatch::note(crate::titlewatch::Site::Descriptor, handle as usize, size_of::<RtvRecord>());
     // SAFETY: the handle is a descriptor slot, at least 112 bytes.
     unsafe { (handle as *mut RtvRecord).write_unaligned(record) };
 }
@@ -507,36 +518,13 @@ struct Views {
     /// How many shapes of views of placed memory there are
     /// ([`SHAPE_PAGES`]; the number of each: [`SHAPE_INDEX`]).
     shapes: usize,
-    /// Entries of views that no resource releases (constant buffer views
-    /// and views of placed memory that did not fit a record), oldest first,
-    /// with the generation each was made at: past [`ownerless_cap`] the
-    /// oldest is freed, so they cannot grow for the whole run.
+    /// Table entries that have no resource to release them, oldest first.
     ownerless: std::collections::VecDeque<(u32, u32)>,
-    /// (`LARP_CAP_GUARD`, [`bound`]) Placed views' entries in the order made, with their generation.
-    placed_queue: std::collections::VecDeque<(u32, u32)>,
-    placed_live: usize,
-    used: Vec<u64>,
-    placed_all: usize,
-    grave: std::collections::VecDeque<(u32, u32, u64, View)>,
-    grave_base: u64,
-    grave_index: Option<std::collections::HashMap<u64, u64>>,
-    placed_free: std::collections::VecDeque<u32>,
-    made: Vec<u64>,
-    placed_kept: usize,
-    pinned: Option<std::collections::HashMap<u64, View>>,
 }
 
-/// How many table entries of views without a resource are kept
-/// ([`Views::ownerless`]). Kept for the run they grow by some 15,000 a
-/// second once the placed-view shapes are full (8.7 GB of table after
-/// 45 minutes, and the index besides); a descriptor names the view it was
-/// written with for a frame or a few, so the oldest of a million are long
-/// out of use. Darner's fix. `LARP_OWNERLESS_VIEWS=<n>` keeps `n` (0: all).
-fn ownerless_cap() -> usize {
-    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CAP.get_or_init(|| {
-        std::env::var("LARP_OWNERLESS_VIEWS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1 << 20)
-    })
+/// Bound constant and placed views that do not fit in a compact record.
+const fn ownerless_cap() -> usize {
+    1 << 20
 }
 
 static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
@@ -546,17 +534,6 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     free: Vec::new(),
     shapes: 0,
     ownerless: std::collections::VecDeque::new(),
-    placed_queue: std::collections::VecDeque::new(),
-    placed_live: 0,
-    used: Vec::new(),
-    placed_all: 0,
-    grave: std::collections::VecDeque::new(),
-    grave_base: 0,
-    grave_index: None,
-    placed_free: std::collections::VecDeque::new(),
-    made: Vec::new(),
-    placed_kept: 0,
-    pinned: None,
 });
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
@@ -621,22 +598,44 @@ fn shape_hash(shape: &Shape) -> u64 {
     h
 }
 
+/// Bits of a [`SHAPE_INDEX`] entry that hold `index + 1` (up to [`SHAPES`],
+/// which is `1 << 22`, so `1..=SHAPES` fits in 23 bits). The top 9 bits store
+/// a hash tag so linear-probe collisions reject in 1 cycle without chasing
+/// [`SHAPE_PAGES`].
+const SHAPE_INDEX_MASK: u32 = (1 << 23) - 1;
+const SHAPE_TAG_SHIFT: u32 = 23;
+const SHAPE_TAG_MASK: u32 = !SHAPE_INDEX_MASK;
+
+#[inline(always)]
+fn shape_tag(h: u64) -> u32 {
+    ((h as u32) << SHAPE_TAG_SHIFT) & SHAPE_TAG_MASK
+}
+
 /// The number of `shape`, whose hash is `h`, from [`SHAPE_INDEX`]; the
 /// place for its number if it has none.
 fn shape_indexed(shape: &Shape, h: u64) -> Result<u32, usize> {
     const _: () = assert!((SHAPES * 2).is_power_of_two());
+    const _: () = assert!(SHAPES <= SHAPE_INDEX_MASK as usize);
+    let mask = (SHAPES * 2) - 1;
     let mut at = (h >> (64 - (SHAPES * 2).trailing_zeros())) as usize;
+    let tag = shape_tag(h);
     loop {
-        match SHAPE_INDEX[at].load(std::sync::atomic::Ordering::Acquire) {
-            0 => return Err(at),
-            n if shape_at(n as usize - 1) == Some(shape) => return Ok(n - 1),
-            _ => at = (at + 1) % (SHAPES * 2),
+        let entry = SHAPE_INDEX[at].load(std::sync::atomic::Ordering::Acquire);
+        if entry == 0 {
+            return Err(at);
         }
+        if (entry & SHAPE_TAG_MASK) == tag {
+            let n = (entry & SHAPE_INDEX_MASK) - 1;
+            if shape_at(n as usize) == Some(shape) {
+                return Ok(n);
+            }
+        }
+        at = (at + 1) & mask;
     }
 }
 
-/// Places of a thread's [`SHAPE_NUMBERS`].
-const SHAPE_NUMBERS_KEPT: usize = 1 << 9;
+/// Sets of a thread's 2-way [`SHAPE_NUMBERS`] cache (4096 sets × 2 ways = 8192 entries).
+const SHAPE_NUMBERS_SETS: usize = 1 << 12;
 
 /// Shapes numbered, by where the number was had: the thread's own list,
 /// [`SHAPE_INDEX`], under [`VIEWS`]' lock (diagnostics builds).
@@ -654,95 +653,40 @@ pub(crate) fn shapes_line(frames: f64) {
     );
 }
 
+#[derive(Clone)]
+struct CachedShape {
+    hash: u64,
+    number: u32,
+    shape: Shape,
+}
+
 thread_local! {
-    /// The numbers of the shapes the thread named last, each at the place
-    /// its words hash to: a shape's number never changes, so the title's
-    /// creates of placed views mostly find it here, with no lock.
-    static SHAPE_NUMBERS: std::cell::RefCell<Vec<Option<(Shape, u32)>>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The numbers of the shapes the thread named last, 2-way set-associative
+    /// with full 64-bit hash tag check before comparing the 116-byte `Shape`:
+    /// slashes conflict misses and avoids full tuple compares on mismatch.
+    static SHAPE_NUMBERS: std::cell::RefCell<Vec<[Option<CachedShape>; 2]>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The number of `shape` ([`Views::shape`]): from the thread's own list
 /// where it is there, else from [`SHAPE_INDEX`], and under [`VIEWS`]' lock
 /// only for a shape that has none yet.
-/// The number of `shape`, whose hash is `h`, if it has one: from the
-/// thread's own list or [`SHAPE_INDEX`], with no lock and none numbered.
-fn shape_known(shape: &Shape, h: u64) -> Option<u32> {
-    let at = h as usize % SHAPE_NUMBERS_KEPT;
-    let known = SHAPE_NUMBERS.with_borrow(|kept| match kept.get(at) {
-        Some(Some((s, n))) if s == shape => Some(*n),
-        _ => None,
-    });
-    known.or_else(|| shape_indexed(shape, h).ok())
-}
-
-/// (`LARP_VIEW_SHAPES`, [`setnames`]) The record words of `view`, a placed
-/// buffer view at `address` (below [`PLACED_ADDRESS_BITS`]) of shape
-/// `shape`: a ring name for a view of per-frame memory whose shape has no
-/// number and was not seen in an earlier frame (`1`), else the shape's
-/// number and the address as today (`verify` also gives the ring name
-/// beside them, for its binds to check).
-fn named_words(view: &View, shape: Shape, address: u64, mode: setnames::Mode) -> Option<[u32; 2]> {
-    use setnames::Mode;
-    let h = shape_hash(&shape);
-    let known = shape_known(&shape, h);
-    // A number of its own (not one `verify` gave only to keep the record as
-    // today): as today.
-    if let Some(n) = known
-        && !(mode == Mode::Verify && setnames::shadow_only(n))
-    {
-        return shape_number(shape, address).map(|n| placed_words(n, address));
-    }
-    if !stage::per_frame(view) {
-        let n = shape_number(shape, address)?;
-        if mode == Mode::Verify {
-            setnames::set_shadow_only(n, false);
-        }
-        return Some(placed_words(n, address));
-    }
-    if setnames::recurring(h) {
-        bound::add(bound::C::NamePromoted);
-        let n = shape_number(shape, address)?;
-        if mode == Mode::Verify {
-            setnames::set_shadow_only(n, false);
-        }
-        return Some(placed_words(n, address));
-    }
-    match mode {
-        Mode::On => {
-            if let Some(name) = setnames::name(view, 0) {
-                bound::add(bound::C::NameMade);
-                return Some(placed_words(setnames::FRAMED_SHAPE, name));
-            }
-            shape_number(shape, address).map(|n| placed_words(n, address))
-        }
-        Mode::Verify => {
-            let n = shape_number(shape, address)?;
-            let words = placed_words(n, address);
-            if known.is_none() {
-                setnames::set_shadow_only(n, true);
-            }
-            let old = u64::from(words[1]) << 32 | u64::from(words[0]);
-            if let Some(name) = setnames::name(view, old) {
-                bound::add(bound::C::NameMade);
-                setnames::map(old, name);
-            }
-            Some(words)
-        }
-        Mode::Report | Mode::Off => {
-            bound::add(bound::C::NameWould);
-            shape_number(shape, address).map(|n| placed_words(n, address))
-        }
-    }
-}
-
-fn shape_number(shape: Shape, address: u64) -> Option<u32> {
+fn shape_number(shape: Shape) -> Option<u32> {
     #[cfg(feature = "diagnostics")]
     let had = |by: usize| SHAPES_NUMBERED[by].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let h = shape_hash(&shape);
-    let at = h as usize % SHAPE_NUMBERS_KEPT;
-    let known = SHAPE_NUMBERS.with_borrow(|kept| match kept.get(at) {
-        Some(Some((s, n))) if *s == shape => Some(*n),
-        _ => None,
+    let set = (h as usize) & (SHAPE_NUMBERS_SETS - 1);
+    let known = SHAPE_NUMBERS.with_borrow_mut(|kept| {
+        let ways = kept.get_mut(set)?;
+        if let Some(c) = &ways[0] && c.hash == h && c.shape == shape {
+            return Some(c.number);
+        }
+        if let Some(c) = &ways[1] && c.hash == h && c.shape == shape {
+            let number = c.number;
+            ways.swap(0, 1);
+            return Some(number);
+        }
+        None
     });
     if known.is_some() {
         #[cfg(feature = "diagnostics")]
@@ -758,26 +702,16 @@ fn shape_number(shape: Shape, address: u64) -> Option<u32> {
         Err(_) => {
             #[cfg(feature = "diagnostics")]
             had(2);
-            let numbered = VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shape(shape, h);
-            let Some((n, new)) = numbered else {
-                // (Full: counted as the shape it would have been.)
-                bound::would_shape(&shape, h, address);
-                return None;
-            };
-            if new {
-                bound::new_shape(&shape, address);
-                if viewpad::mode() != viewpad::Mode::Off {
-                    viewpad::new_shape(&shape, address);
-                }
-            }
-            n
+            VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?
         }
     };
     SHAPE_NUMBERS.with_borrow_mut(|kept| {
         if kept.is_empty() {
-            kept.resize(SHAPE_NUMBERS_KEPT, None);
+            kept.resize_with(SHAPE_NUMBERS_SETS, || [None, None]);
         }
-        kept[at] = Some((shape, n));
+        let ways = &mut kept[set];
+        ways[1] = ways[0].take();
+        ways[0] = Some(CachedShape { hash: h, number: n, shape });
     });
     Some(n)
 }
@@ -879,13 +813,11 @@ fn normalize_placed_desc(unordered: bool, desc: &[u32; 16]) -> [u32; 16] {
 /// resource view, and `desc[9]` of a buffer view of either kind (after its flags). They are 0 in the
 /// view that [`placed_of`] makes of the shape; the host reads none of them.
 fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
-    let resource = crate::resource::placed_desc_key(resource);
-    let desc = normalize_placed_desc(unordered, desc);
     let mut rest = [0u32; 14];
     rest[..10].copy_from_slice(&desc[..10]);
     rest[10..].copy_from_slice(&desc[12..]);
     (
-        (unordered, resource, rest),
+        (unordered, *resource, rest),
         u64::from(desc[10]) | u64::from(desc[11]) << 32,
     )
 }
@@ -896,20 +828,12 @@ fn placed_words(shape: u32, address: u64) -> [u32; 2] {
     kind_words(PLACED, u64::from(shape) << PLACED_ADDRESS_BITS | address)
 }
 
-/// Whether the record words `i`, `generation` name a view by the ring of
-/// `LARP_VIEW_SHAPES` ([`setnames`]).
-pub(crate) fn is_ring_named(i: u32, generation: u32) -> bool {
-    generation >> KIND_SHIFT == PLACED
-        && (payload(i, generation) >> PLACED_ADDRESS_BITS) as u32 == setnames::FRAMED_SHAPE
-        && setnames::mode() == setnames::Mode::On
-}
-
 /// The view of placed memory [`placed_words`] named, or of a mip handle
 /// [`mip_words`] named.
 fn placed_of(i: u32, generation: u32) -> Option<View> {
     let payload = payload(i, generation);
     let bits = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
-    if is_ring_named(i, generation) {
+    if setnames::is_name(generation, payload) {
         return setnames::view(bits);
     }
     let address = if generation >> KIND_SHIFT == MIP { crate::mips::from_record(bits) } else { bits };
@@ -991,16 +915,16 @@ fn shapes_reported() {
 }
 
 impl Views {
-    /// The number of `shape`, a new one if it is not there yet, and whether
-    /// it is new; `None` when the shapes are full ([`bound::cap`]; the view
-    /// is then a table entry).
-    fn shape(&mut self, shape: Shape, h: u64) -> Option<(u32, bool)> {
+    /// The number of `shape`, a new one if it is not there yet; `None` when
+    /// the shapes are full (the view is then a table entry).
+    fn shape(&mut self, shape: Shape, h: u64) -> Option<u32> {
         // (Another thread may have numbered it since the caller looked.)
         let place = match shape_indexed(&shape, h) {
-            Ok(n) => return Some((n, false)),
+            Ok(n) => return Some(n),
             Err(place) => place,
         };
-        if self.shapes >= bound::cap() {
+        let limit = if setnames::enabled() { setnames::FRAMED_SHAPE as usize } else { SHAPES };
+        if self.shapes >= limit {
             return None;
         }
         let at = self.shapes;
@@ -1010,9 +934,8 @@ impl Views {
         let page = SHAPE_PAGES[at / SHAPE_PAGE].get_or_init(|| (0..SHAPE_PAGE).map(|_| std::sync::OnceLock::new()).collect());
         let _ = page[at % SHAPE_PAGE].set(shape);
         self.shapes += 1;
-        SHAPE_INDEX[place].store(at as u32 + 1, std::sync::atomic::Ordering::Release);
-        bound::shapes_reached(self.shapes);
-        Some((at as u32, true))
+        SHAPE_INDEX[place].store(shape_tag(h) | (at as u32 + 1), std::sync::atomic::Ordering::Release);
+        Some(at as u32)
     }
 
     /// The record words of `view` as a table entry: its entry (a new or a
@@ -1021,49 +944,11 @@ impl Views {
         self.entry_kept(view, ownerless_cap())
     }
 
-    /// [`entry`](Self::entry), keeping at most `cap` entries of views
-    /// without a resource (0: all).
     fn entry_kept(&mut self, view: View, cap: usize) -> [u32; 2] {
-        let ownerless = view.resources() == [0, 0] && matches!(view, View::Constant(..) | View::Placed(..));
-        let fresh = !self.index.contains_key(&view);
-        let words = self.entry_made(view);
-        if ownerless && fresh {
-            self.ownerless.push_back((words[0], words[1]));
-            while cap != 0 && self.ownerless.len() > cap {
-                let (i, generation) = self.ownerless.pop_front().expect("longer than cap");
-                self.free_ownerless(i, generation);
-            }
-        }
-        words
-    }
-
-    /// Frees entry `i` if it still holds the view it had at `generation`
-    /// (it may have been freed and made again for another view since).
-    fn free_ownerless(&mut self, i: u32, generation: u32) {
-        let Some((view, current)) = self.list.get(i as usize).cloned() else {
-            return;
-        };
-        if current != generation || self.index.get(&view) != Some(&i) {
-            return;
-        }
-        self.index.remove(&view);
-        self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
-        self.free.push(i);
-    }
-
-    fn entry_made(&mut self, view: View) -> [u32; 2] {
-        let guard = bound::guard();
-        let placed = guard != bound::Guard::Off && matches!(view, View::Placed(..));
         let i = match self.index.get(&view) {
-            Some(&i) => {
-                if placed {
-                    self.placed_used(i, guard);
-                }
-                i
-            }
+            Some(&i) => i,
             None => {
-                let freed = if placed { self.placed_free.pop_front() } else { self.free.pop() };
-                let i = match freed {
+                let i = match self.free.pop() {
                     Some(i) => {
                         self.list[i as usize].0 = view.clone();
                         i
@@ -1076,155 +961,43 @@ impl Views {
                 for r in view.resources().into_iter().filter(|&r| r != 0) {
                     self.by_resource.entry(r).or_default().push(i);
                 }
+                let ownerless = matches!(view, View::Constant(..) | View::Placed(..));
                 self.index.insert(view, i);
-                if placed {
-                    self.placed_made(i);
+                if ownerless {
+                    self.ownerless.push_back((i, self.list[i as usize].1));
+                    if self.ownerless.len() > cap
+                        && let Some((old, generation)) = self.ownerless.pop_front()
+                    {
+                        self.free_ownerless(old, generation);
+                    }
                 }
                 i
             }
         };
-        let words = [i, self.list[i as usize].1];
-        if placed {
-            self.bound_placed(guard);
-        }
-        words
+        [i, self.list[i as usize].1]
     }
 
-    /// (`LARP_CAP_GUARD`) Entry `i`, of a placed view, is made: it stands
-    /// and waits in the queue the bound looks through.
-    fn placed_made(&mut self, i: u32) {
-        let generation = self.list[i as usize].1;
-        if self.used.len() < self.list.len() {
-            self.used.resize(self.list.len(), 0);
+    fn free_ownerless(&mut self, i: u32, generation: u32) {
+        let (view, current) = &mut self.list[i as usize];
+        if *current != generation || self.index.get(view) != Some(&i) {
+            return;
         }
-        if self.made.len() < self.list.len() {
-            self.made.resize(self.list.len(), 0);
+        self.index.remove(view);
+        *current = ((generation + 1) & GENERATIONS).max(1);
+        self.free.push(i);
+        let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
+        if ended.len() == ENDED_LOG {
+            ended.pop_front();
         }
-        self.used[i as usize] = crate::frame::current() + 1;
-        self.made[i as usize] = crate::frame::current() + 1;
-        self.placed_queue.push_back((i, generation));
-        self.placed_live += 1;
-        self.placed_all += 1;
-    }
-
-    /// (`LARP_CAP_GUARD`) Entry `i`, of a placed view, is written or read
-    /// now. One the bound marked (`verify`) stands again.
-    fn placed_used(&mut self, i: u32, guard: bound::Guard) {
-        if let Some(used) = self.used.get_mut(i as usize) {
-            *used = crate::frame::current() + 1;
-        }
-        if guard == bound::Guard::Verify && bound::marked(i).0 == self.list[i as usize].1 {
-            bound::mark(i, 0);
-            self.placed_queue.push_back((i, self.list[i as usize].1));
-            self.placed_live += 1;
-        }
-    }
-
-    /// (`1`) The view entry `i` had at `generation` when the bound ended it,
-    /// if the grave has it still.
-    /// A view found in the grave (not pinned yet) is pinned: its record
-    /// lives on. With the frames since its end (0 if pinned before).
-    fn grave_view(&mut self, i: u32, generation: u32) -> Option<(View, u64)> {
-        let key = u64::from(generation) << 32 | u64::from(i);
-        if let Some(view) = self.pinned.as_ref().and_then(|p| p.get(&key)) {
-            return Some((view.clone(), 0));
-        }
-        let seq = *self.grave_index.as_ref()?.get(&key)?;
-        let (gi, gg, at, view) = self.grave.get(seq.checked_sub(self.grave_base)? as usize)?;
-        if *gi != i || *gg != generation {
-            return None;
-        }
-        let (view, age) = (view.clone(), (crate::frame::current() + 1).saturating_sub(*at));
-        self.pinned.get_or_insert_with(Default::default).insert(key, view.clone());
-        bound::add_now(bound::C::GravePinned);
-        Some((view, age.max(1)))
-    }
-
-    /// Entry `i`'s view of `generation`, ended by the bound in frame `now`,
-    /// into the grave; the oldest there leave once kept long enough.
-    fn bury(&mut self, i: u32, generation: u32, view: View, now: u64) {
-        let index = self.grave_index.get_or_insert_with(Default::default);
-        let seq = self.grave_base + self.grave.len() as u64;
-        self.grave.push_back((i, generation, now, view));
-        index.insert(u64::from(generation) << 32 | u64::from(i), seq);
-        while self.grave.len() > bound::GRAVE_MIN {
-            let Some(&(oi, og, at, _)) = self.grave.front() else { break };
-            if at + bound::GRAVE_FRAMES > now && self.grave.len() <= bound::GRAVE {
-                break;
-            }
-            let key = u64::from(og) << 32 | u64::from(oi);
-            if index.get(&key) == Some(&self.grave_base) {
-                index.remove(&key);
-            }
-            self.grave.pop_front();
-            self.grave_base += 1;
-            bound::add(bound::C::GraveLeft);
-        }
-    }
-
-    /// (`LARP_CAP_GUARD`) Past [`bound::BOUND`] entries of placed views,
-    /// looks at a few of the oldest: one used in the last [`bound::AGE`]
-    /// frames (a write, a read of its view, a bind of its kept view) goes to
-    /// the back (so the bound is exceeded only by entries in use); any other
-    /// ends as a released resource's views do (its generation moved, its
-    /// kept view told, `stage::forgot`), its view kept in the grave for a
-    /// record that still names it ([`Views::grave_view`], by the record's
-    /// words; after the grave let it go a record names no view, never
-    /// another). `verify`: marked only.
-    fn bound_placed(&mut self, guard: bound::Guard) {
-        let now = crate::frame::current() + 1;
-        let mut looked = 0;
-        while self.placed_live > bound::BOUND && looked < 16 {
-            let Some((i, generation)) = self.placed_queue.pop_front() else { break };
-            looked += 1;
-            let Some((view, current)) = self.list.get(i as usize) else { continue };
-            if *current != generation || !matches!(view, View::Placed(..)) {
-                continue;
-            }
-            let last =
-                self.used.get(i as usize).copied().unwrap_or(0).max(stage::entry_used(i)).max(bound::last_bind(i));
-            // Used past its first frames: no view of one frame's memory, its
-            // records may be bound again long after (a level's views at each
-            // lap): kept for good, as a resource's view, out of the queue.
-            let made = self.made.get(i as usize).copied().unwrap_or(0);
-            if made != 0 && last > made + bound::SPAN {
-                self.placed_live -= 1;
-                self.placed_kept += 1;
-                bound::add(bound::C::BoundLongLived);
-                continue;
-            }
-            if last + bound::AGE > now {
-                self.placed_queue.push_back((i, generation));
-                bound::add(bound::C::BoundKept);
-                continue;
-            }
-            self.placed_live -= 1;
-            bound::mark(i, generation);
-            bound::add_now(bound::C::BoundEnded);
-            if guard != bound::Guard::On {
-                continue;
-            }
-            let view = view.clone();
-            self.index.remove(&view);
-            self.placed_all = self.placed_all.saturating_sub(1);
-            self.bury(i, generation, view, now);
-            self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
-            self.placed_free.push_back(i);
-            let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
-            if ended.len() == ENDED_LOG {
-                ended.pop_front();
-            }
-            ended.push_back((ENDED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1, i));
-            drop(ended);
-            stage::forgot(i, generation);
-        }
+        ended.push_back((ENDED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1, i));
+        stage::forgot(i, generation);
     }
 }
 
 /// The two words that name `view` in a record: the view itself where its
 /// kind allows ([`Views`]), else its table entry.
-fn words_for(view: View) -> [u32; 2] {
-    match &view {
+fn words_for(mut view: View) -> [u32; 2] {
+    match &mut view {
         View::Constant(address, size) => {
             if let Some(words) = constant_words(*address, *size) {
                 #[cfg(feature = "diagnostics")]
@@ -1233,26 +1006,34 @@ fn words_for(view: View) -> [u32; 2] {
             }
         }
         View::Placed(unordered, resource, desc) => {
+            *resource = crate::resource::placed_desc_key(resource);
+            *desc = normalize_placed_desc(*unordered, desc);
             let (shape, address) = shape_of(*unordered, resource, desc);
             if crate::mips::is_handle(address)
-                && let Some(shape) = shape_number(shape, address)
+                && let Some(shape) = shape_number(shape)
             {
                 return mip_words(shape, address);
             }
-            let mode = setnames::mode();
-            if mode != setnames::Mode::Off
-                && address >> PLACED_ADDRESS_BITS == 0
-                && resource[0] == 1
-                && let Some(words) = named_words(&view, shape, address, mode)
-            {
-                return words;
-            }
-            if address >> PLACED_ADDRESS_BITS == 0
-                && let Some(shape) = shape_number(shape, address)
-            {
-                #[cfg(feature = "diagnostics")]
-                NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return placed_words(shape, address);
+            if address >> PLACED_ADDRESS_BITS == 0 {
+                if !crate::mips::is_handle(address)
+                    && resource[0] == 1
+                    && setnames::enabled()
+                {
+                    let len = (u64::from(resource[4]) | u64::from(resource[5]) << 32).max(1);
+                    let hash = shape_hash(&shape);
+                    if shape_indexed(&shape, hash).is_err()
+                        && crate::regions::in_graphics_heap(address as usize, address.saturating_add(len) as usize)
+                        && !setnames::recurring(hash)
+                        && let Some(name) = setnames::name(&view)
+                    {
+                        return placed_words(setnames::FRAMED_SHAPE, name);
+                    }
+                }
+                if let Some(shape) = shape_number(shape) {
+                    #[cfg(feature = "diagnostics")]
+                    NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return placed_words(shape, address);
+                }
             }
         }
         _ => {}
@@ -1491,8 +1272,9 @@ fn write_record(handle: u64, view: View) -> bool {
 /// (not 0); in a view's slot (32 bytes) with the five words `carried`
 /// after them ([`Record::carried`]).
 fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) {
+    // A view made straight into a persistent table in a rewrite.
+    crate::tablefill::will_write(handle, 1);
     let _writing = writing(handle);
-    crate::titlewatch::note(crate::titlewatch::Site::Descriptor, handle as usize, if carried.is_some() { 32 } else { 12 });
     match carried {
         Some([a, b, c, d, e]) => {
             // SAFETY: the handle is a view's descriptor slot, 32 bytes.
@@ -1568,17 +1350,24 @@ pub(crate) fn writing(handle: u64) -> Writing {
 /// The first `N` words of the record at `handle` (3: tag, index,
 /// generation; 8: a view's whole record), never parts of two writes
 /// ([`Stripe`]).
+#[inline]
 pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
-    use std::sync::atomic::{Ordering, fence};
+    use std::sync::atomic::Ordering;
     let stripe = stripe(handle);
     #[cfg(feature = "diagnostics")]
     let mut again = false;
     loop {
         let before = stripe.load(Ordering::Acquire);
-        if before.is_multiple_of(STRIPE_DONE) {
+        if before & (STRIPE_DONE - 1) == 0 {
             let words = read_words::<N>(handle);
-            // The words are read before the stripe is read again.
-            fence(Ordering::Acquire);
+            // The words are read before the stripe is read again. On x86-64 TSO
+            // loads are already ordered with respect to later loads, so a compiler
+            // fence suffices without emitting an extra barrier; other architectures
+            // use an acquire fence.
+            #[cfg(target_arch = "x86_64")]
+            std::sync::atomic::compiler_fence(Ordering::Acquire);
+            #[cfg(not(target_arch = "x86_64"))]
+            std::sync::atomic::fence(Ordering::Acquire);
             if stripe.load(Ordering::Relaxed) == before {
                 #[cfg(feature = "diagnostics")]
                 if again {
@@ -1597,9 +1386,28 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
 
 /// The first `N` words at `handle`: at a 16-byte boundary (a slot of the
 /// title's heaps) by 16-byte loads, each one access.
+#[inline]
 fn read_words<const N: usize>(handle: u64) -> [u32; N] {
     #[cfg(target_arch = "x86_64")]
-    if handle.is_multiple_of(16) {
+    if handle & 15 == 0 {
+        if N == 8 {
+            // Fast path for full 32-byte view records (two aligned 16-byte loads,
+            // no zero-init or chunk copy loop).
+            let p = handle as *const core::arch::x86_64::__m128i;
+            // SAFETY: 32-byte descriptor slot, 16-byte aligned; volatile ensures
+            // each 16-byte half is loaded whole.
+            let pair = unsafe { [p.read_volatile(), p.add(1).read_volatile()] };
+            let mut out = [0u32; N];
+            // SAFETY: `N == 8`, so `out` is 32 bytes matching `[__m128i; 2]`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    (&raw const pair).cast::<u32>(),
+                    out.as_mut_ptr(),
+                    8,
+                );
+            }
+            return out;
+        }
         let mut words = [0; N];
         for (k, part) in words.chunks_mut(4).enumerate() {
             // SAFETY: inside the slot (16 bytes at least, 32 for a view's
@@ -1735,30 +1543,9 @@ pub(crate) fn forget(resource: usize) {
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
-            let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+            let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
             let (view, current) = views.list.get(i as usize)?;
-            if *current != generation {
-                // A record of an entry of a placed view the bound ended: its
-                // view from the grave while it has it (`bound`).
-                if bound::guard() == bound::Guard::On && bound::marked(i).0 != 0 {
-                    if let Some((view, age)) = views.grave_view(i, generation) {
-                        bound::add_now(bound::C::BoundRecovered);
-                        if age != 0 {
-                            bound::age(bound::Ages::GraveHit, age);
-                        }
-                        return Some(view);
-                    }
-                    bound::add_now(bound::C::BoundRead);
-                }
-                return None;
-            }
-            let guard = bound::guard();
-            if guard != bound::Guard::Off && matches!(view, View::Placed(..)) {
-                let view = view.clone();
-                views.placed_used(i, guard);
-                return Some(view);
-            }
-            Some(view.clone())
+            (*current == generation).then(|| view.clone())
         }
         CONSTANT => Some(constant_of(i, generation)),
         PLACED | MIP => placed_of(i, generation),
@@ -1808,14 +1595,19 @@ pub(crate) fn view(handle: u64) -> Option<View> {
 /// The address in the record words `i` and `generation`, if they name a
 /// view of placed memory whole ([`placed_words`]).
 pub(crate) fn placed_address(i: u32, generation: u32) -> Option<u64> {
-    if is_ring_named(i, generation) {
-        // (The ring's view holds it: none once its slot is taken again.)
-        return match placed_of(i, generation)? {
+    if generation >> KIND_SHIFT != PLACED {
+        return None;
+    }
+    let bits = payload(i, generation);
+    let address = bits & ((1 << PLACED_ADDRESS_BITS) - 1);
+    if setnames::is_name(generation, bits) {
+        setnames::view(address).and_then(|view| match view {
             View::Placed(_, _, desc) => Some(u64::from(desc[10]) | u64::from(desc[11]) << 32),
             _ => None,
-        };
+        })
+    } else {
+        Some(address)
     }
-    (generation >> KIND_SHIFT == PLACED).then(|| payload(i, generation) & ((1 << PLACED_ADDRESS_BITS) - 1))
 }
 
 /// A view's record as [`write_words`] wrote it into its 32-byte slot: the
@@ -1842,6 +1634,43 @@ pub(crate) fn staged_record(handle: u64) -> Option<Record> {
     // bytes.)
     let [tag, i, generation, a, b, c, d, e] = read_record::<8>(handle);
     (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT).then_some(Record { i, generation, carried: [a, b, c, d, e] })
+}
+
+/// Decoded 32-byte slot record from pre-read `[u64; 4]` words, covering both
+/// staged records and inline constant buffer views without re-reading the slot.
+#[derive(Clone, Copy)]
+pub(crate) enum DecodedRecord {
+    Staged(Record),
+    Constant(u64, u32),
+}
+
+/// Takes a coherent snapshot of the view slot for table comparison and decoding.
+#[inline]
+pub(crate) fn record_words(handle: u64) -> [u64; 4] {
+    // SAFETY: Both arrays have the same size and every bit pattern is valid.
+    unsafe { std::mem::transmute(read_record::<8>(handle)) }
+}
+
+/// Decodes a valid view slot record from 4 pre-read `u64` words.
+#[inline]
+pub(crate) fn record_from_words(words: [u64; 4]) -> Option<DecodedRecord> {
+    // SAFETY: `[u64; 4]` is 32 bytes, matching eight `u32` words.
+    let [tag, i, generation, a, b, c, d, e]: [u32; 8] = unsafe { std::mem::transmute(words) };
+    if tag != VIEW_TAG {
+        return None;
+    }
+    if generation >> KIND_SHIFT == CONSTANT {
+        let payload = payload(i, generation);
+        let code = (payload >> CONSTANT_ADDRESS_BITS) as u32;
+        let size = if code >> 14 == 0 { code } else { (code & 0x3fff) << 8 };
+        return Some(DecodedRecord::Constant(payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size));
+    }
+    Some(DecodedRecord::Staged(Record { i, generation, carried: [a, b, c, d, e] }))
+}
+
+/// Resolves the [`View`] of a non-constant [`Record`] (`i`, `generation`) without re-reading memory.
+pub(crate) fn view_of_record(r: &Record) -> Option<View> {
+    view_at(r.i, r.generation)
 }
 
 /// A description of `N` words, if the title passes one.
@@ -1894,15 +1723,13 @@ pub(crate) extern "system" fn create_placed_srv(
 ) {
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
-        let resource = crate::resource::placed_desc_key(&resource);
-        let desc = normalize_placed_desc(false, &desc);
         // A mip handle where the address was: the view of the handle's
         // texture (`crate::mips`; the title's view writers call it directly).
         if crate::mips::is_handle(u64::from(desc[10]) | u64::from(desc[11]) << 32) {
             crate::mips::view_of(&resource, &desc, handle, true);
             return;
         }
-        let view = View::Placed(false, resource, desc);
+        let view = View::Placed(false, resource, normalize_placed_desc(false, &desc));
         // A texture of `crate::texevents`: its levels go up now, and the
         // slot is made after their copy, at the next submission.
         if crate::texevents::takes(&view) {
@@ -1943,6 +1770,9 @@ fn event_record(handle: u64, view: View) {
     let carried = stage::carry(&host, i, generation);
     #[cfg(feature = "diagnostics")]
     RECORDS[EVENT_WRITES].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // A persistent table's lock, if this is one's slot in a rewrite, before
+    // the host heap's lock below, not under it.
+    crate::tablefill::will_write(handle, 1);
     apart_from_makings(handle, || {
         crate::texevents::slot_writing(handle, u64::from(generation) << 32 | u64::from(i));
         write_words(handle, i, generation, Some(carried));
@@ -1984,9 +1814,7 @@ pub(crate) extern "system" fn create_placed_uav(
 ) {
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
-        let resource = crate::resource::placed_desc_key(&resource);
-        let desc = normalize_placed_desc(true, &desc);
-        placed_record(handle, View::Placed(true, resource, desc));
+        placed_record(handle, View::Placed(true, resource, normalize_placed_desc(true, &desc)));
     }
 }
 
@@ -2004,18 +1832,11 @@ fn placed_record(handle: u64, view: View) {
     write_words(handle, i, generation, Some(carried));
     // With the padding normalized ([`normalize_placed_desc`]) a view of a
     // texture placed where one of the same shape was gets the record that
-    // view had, so the slot would be taken for unchanged and keep the old
-    // texture's copy, which the old texture's release then makes null (black
-    // squares until something makes the slot again, seen at load-in). The
-    // title's create always makes the slot, as every create did when the
-    // padding made each record new.
-    if let Some((heap, index)) = shader_slot(handle)
-        && let Some(Some(host)) = heap.host.get()
-    {
-        host.remake(index, handle, host::By::Write);
-        return;
-    }
-    mirror(handle, host::By::Write);
+    // view had, so `mirror` would skip the slot (`prev_made == key`) and keep
+    // the old texture's copy, which the old texture's release then nulls
+    // (`unmake_shown` -> black textures). Always remake on placed create,
+    // queuing into `pending` if the shader-visible heap is not yet materialized.
+    remake(handle, host::By::Write);
 }
 
 /// Device method.
@@ -2042,6 +1863,10 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         // the last slot back where the destination overlaps the source past
         // its start, as a copy of the whole range would.
         let back = dst > src && dst < src + len;
+        // Before the first slot changes (`crate::list::thin`).
+        if kind == VIEWS_KIND {
+            crate::tablefill::will_write(dst, len);
+        }
         for k in 0..u64::from(count) {
             let at = (if back { u64::from(count) - 1 - k } else { k }) * step;
             let _writing = writing(dst + at);
@@ -2208,57 +2033,42 @@ static FUNCTIONS: Table<24> = {
 };
 
 #[cfg(test)]
-mod ownerless_tests {
+mod placed_view_tests {
     use super::*;
 
-    /// Entries of views no resource releases stay under their cap: the
-    /// oldest go stale, the newest still name their views, entries are
-    /// reused rather than added, and views of resources are never dropped.
     #[test]
-    fn ownerless_entries_are_capped() {
+    fn normalization_keeps_address_and_buffer_fields() {
+        let mut desc = [u32::MAX; 16];
+        desc[1] = 1;
+        let srv = normalize_placed_desc(false, &desc);
+        assert_eq!(srv, [u32::MAX, 1, u32::MAX, 0, u32::MAX, u32::MAX, u32::MAX, u32::MAX,
+                         u32::MAX, 0, u32::MAX, u32::MAX, 0, 0, 0, 0]);
+        let uav = normalize_placed_desc(true, &desc);
+        assert_eq!(uav[3], u32::MAX); // Part of FirstElement in a UAV.
+        assert_eq!(uav[9..], [0, u32::MAX, u32::MAX, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn ownerless_entries_reuse_slots_with_a_new_generation() {
         let mut views = Views {
-            list: Vec::new(),
-            index: std::collections::BTreeMap::new(),
-            by_resource: std::collections::BTreeMap::new(),
-            free: Vec::new(),
+            list: Default::default(),
+            index: Default::default(),
+            by_resource: Default::default(),
+            free: Default::default(),
             shapes: 0,
-            ownerless: std::collections::VecDeque::new(),
-            placed_queue: std::collections::VecDeque::new(),
-            placed_live: 0,
-            used: Vec::new(),
-            placed_all: 0,
-            grave: std::collections::VecDeque::new(),
-            grave_base: 0,
-            grave_index: None,
-            placed_free: std::collections::VecDeque::new(),
-            made: Vec::new(),
-            placed_kept: 0,
-            pinned: None,
+            ownerless: Default::default(),
         };
-        let placed = |n: u32| View::Placed(false, [n; 14], [n; 16]);
-        let named = |views: &Views, words: [u32; 2], view: &View| {
-            views.list.get(words[0] as usize).is_some_and(|(v, g)| *g == words[1] && v == view)
-        };
-        let words: Vec<[u32; 2]> = (0..10).map(|n| views.entry_kept(placed(n), 4)).collect();
-        assert_eq!(views.index.len(), 4, "four kept");
-        assert!(views.list.len() <= 5, "entries reused, not added: {}", views.list.len());
-        for n in 0..6 {
-            assert!(!named(&views, words[n], &placed(n as u32)), "entry {n} stale");
-        }
-        for n in 6..10 {
-            assert!(named(&views, words[n], &placed(n as u32)), "entry {n} kept");
-        }
-        assert_eq!(views.entry_kept(placed(9), 4), words[9]);
-        let shader = View::Shader(0x1234, None);
-        let kept = views.entry_kept(shader.clone(), 4);
-        for n in 10..40 {
-            views.entry_kept(placed(n), 4);
-        }
-        assert!(named(&views, kept, &shader));
-        assert!(views.list.len() <= 6);
-        for n in 40..60 {
-            views.entry_kept(placed(n), 0);
-        }
-        assert_eq!(views.index.len(), 1 + 4 + 20);
+        let a = View::Constant(16, 16);
+        let b = View::Constant(32, 16);
+        let c = View::Constant(48, 16);
+        let first = views.entry_kept(a.clone(), 1);
+        assert_eq!(views.entry_kept(a.clone(), 1), first);
+        views.entry_kept(b.clone(), 1);
+        let third = views.entry_kept(c, 1);
+        assert_eq!(views.list.len(), 2);
+        assert_eq!(views.index.len(), 1);
+        assert!(!views.index.contains_key(&a) && !views.index.contains_key(&b));
+        assert_eq!(first[0], third[0]);
+        assert_ne!(first[1], third[1]);
     }
 }
