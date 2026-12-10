@@ -2,20 +2,19 @@
 
 # larp-villain
 
-The full larp build, built on GIMZZY larp 4.5.1 (source from `GimzzyLarp-v4.5.1.zip`), with first person, a first-person driving camera, a speedometer (round dial with NOS and fuel or charge bars), the Manual 6 gearbox with a clutch, mouse and keyboard play, working TV and phone call audio and the water fix, plus fixes for AMD cards. It is the exact tree that was built and played under Proton on AMD (RADV) with the Wine host. Everything below the line is the upstream README.
+The full larp build, built on GIMZZY larp 4.5.2 (source from `GimzzyLarp-v4.5.2.zip`), with first person, a first-person driving camera, a speedometer (round dial with NOS and fuel or charge bars), the Manual 6 gearbox with a clutch, mouse and keyboard play, working TV and phone call audio and the water fix, Menyoo DX12 (a mod menu), plus fixes for AMD cards. It is the exact tree that was built and played under Proton on AMD (RADV) with the Wine host. Everything below the line is the upstream README.
 
 ![The speedometer dial with the NOS and fuel bars](docs/speedometer-dial.png)
 
 ## New in this version
 
-- Built on GIMZZY larp 4.5.1 (its source, `GimzzyLarp-v4.5.1.zip`), merged with the mods above. First start compiles every shader again (15 to 25 minutes on a fast PC).
-- **First-person driving camera, by Stygia** ([fp-drivecam](https://github.com/reqlay/fp-drivecam), used with Stygia's permission; all the driving updates and fixes are Stygia's): in first person in a vehicle the camera moves with the car. Braking, acceleration, cornering, bumps, impacts and landings move the head, with look-ahead into turns, drift slip, a levelled or leaned horizon on bikes, quads and boats, and G-load and horizon stabilisation in planes and helicopters. Settings in `fp-drivecam.ini` next to `larp.exe`, made on first use and re-read while the game runs; `LARP_FP_DRIVECAM=0` leaves it out.
-- **Manual 6 clutch (new):** in manual, hold **LB** to disengage the drive: the engine revs freely and no torque reaches the wheels. `LARP_MANUAL_CLUTCH=<button>` picks another button, `off` removes it. Manual 6 is jackonick's 2026-12-06 version; it also acts only while you sit in a vehicle now (shift taps were taken on foot beside a parked car).
-- First person: the phone-call focus fix now also covers a call held out on speaker (the phone at 30 to 40 cm). Reading texts is left as the game has it.
-- Lucia's makeup: the glossy plastic face and makeup replacing the skin with Everyday and Evening mirror makeup (LarpCity pull requests 3260 and 3261: compact pixel exports routed to the enabled colour targets, and bounded scalar table reads in the decoration blur). Not yet checked in the game.
-- GIMZZY 4.5.1's own fixes: sun and local-light shadow masks translate exactly on 32-lane GPUs, SSR reflections on water, boats and glass no longer resolve in 4x4 squares, and more (see GIMZZY's `CHANGELOG.md`).
+- Built on GIMZZY larp 4.5.2 (its source, `GimzzyLarp-v4.5.2.zip`), merged with the mods above. The first start compiles the shaders again (15 to 25 minutes on a fast PC). Needs Direct3D 12 Agility SDK 1.621: `bin\D3D12` carries it.
+- **Menyoo DX12 v3.6.1** (joeplenty, MIT) is in the release: `bin\dxgi.dll` and `bin\menyooStuff`. F7 opens its menu (RB + D-pad Down on a pad), F6 warps to the map waypoint. Delete `bin\dxgi.dll` to leave it out. See `NOTICE-MENYOO.txt`.
+- GIMZZY 4.5.2's own changes: a compute shader that 32-lane GPUs refused at every start now builds, sharper textures under an upscaler, less ghosting on fast camera turns, better DLSS and Skodar frame generation (the game's camera and its move are given), two audio decoder fixes and phone call audio, a crash at 4K with every quality option at ultra, saves kept in `%APPDATA%\GimzzyLarp\data` (as this release already did), faster shader compiling at a cold start (see GIMZZY's `CHANGELOG.md`).
+- `LARP_SLFG_MATRICES=1` and `LARP_F16_NATIVE=1` are on in the launchers, as in GIMZZY's package.
+- The mods are carried over unchanged: first person, the first-person driving camera (Stygia, fp-drivecam v0.5.0), the Manual 6 clutch (jackonick), the speaker-phone focus, the makeup fixes, the speedometer, Protagonist Swap 2.1.
 
-Not changed: in first person the camera is still limited in pitch on the phone, and at an ATM the camera stays in first person. The driving camera, the clutch, the speaker-phone focus and the makeup fixes have not been played yet.
+Not changed: in first person the camera is still limited in pitch on the phone, and at an ATM the camera stays in first person. The 4.5.2 merge and Menyoo 3.6.1 together have not been played through yet.
 
 Each mod has a flag, an environment variable of the process that starts `larp.exe`. All the mods are on by default; set the flag to turn one off.
 
@@ -95,6 +94,7 @@ Taken from GIMZZY's larp build (GPL-3.0-or-later, see `NOTICE-GIMZZY.txt`, which
 - **First person** (View's fourth step, the apartment fix), the fix for blurry phone calls and the **speedometer**: this fork (Villain-GH).
 - **First-person driving camera**, and all its updates and fixes: **Stygia** ([fp-drivecam](https://github.com/reqlay/fp-drivecam), MIT, v0.5.0: now with brake-to-stop suspension rebound, side-slope camber leveling and a wheelie side-peek scaled to the bike's chassis; its licence is kept in `crates/larp-loader/src/drivecam/LICENSE-fp-drivecam`), reimplemented here with Stygia's permission.
 - **Manual 6 gearbox**, its clutch and the gear and RPM reading the speedometer shows: **jackonick** ([jackonick/Manual-6](https://github.com/jackonick/Manual-6)), GPL-3.0-or-later.
+- **Menyoo DX12** (`bin\dxgi.dll` and `bin\menyooStuff` in the release): **joeplenty** ([menyoo-dx12](https://github.com/joeplenty/menyoo-dx12)), MIT.
 - **Protagonist Swap** (`bin\winmm.dll` in the release): **Sweet-Victory** ([protagonist-swap-mod](https://github.com/Sweet-Victory/protagonist-swap-mod)), GPL-3.0-or-later.
 - The rest as below.
 

@@ -117,6 +117,7 @@ fn replacements_in(shaders: &Path, sources: &Path, out: &Path, strict: bool) {
     println!("cargo:rerun-if-changed={}", shaders.display());
     println!("cargo:rerun-if-changed={}", out.display());
     println!("cargo:rerun-if-env-changed=DXC");
+    println!("cargo:rerun-if-env-changed=DXC_6_10");
     let Ok(entries) = std::fs::read_dir(sources) else {
         return;
     };
@@ -150,11 +151,32 @@ fn replacements_in(shaders: &Path, sources: &Path, out: &Path, strict: bool) {
             }
             continue;
         }
+        let fresh = |to: &Path| modified(to).is_some_and(|made| Some(made) >= from && Some(made) >= include);
         let to = out.join(format!("{name}.dxil"));
-        if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+        if !fresh(&to)
+            && let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile)
+        {
+            failed.push(e);
+        }
+        // A source that reads the hit triangle's corners from the structure is compiled again
+        // at shader model 6.10 into `6_10` (dxc 1.10 or newer, named in `DXC_6_10`).
+        if !std::fs::read_to_string(path).is_ok_and(|text| text.contains("CommittedTriangleObjectPositions")) {
             continue;
         }
-        if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile) {
+        let at = out.join("6_10");
+        let to = at.join(format!("{name}.dxil"));
+        if fresh(&to) {
+            continue;
+        }
+        let Some(newer) = std::env::var_os("DXC_6_10").map(PathBuf::from) else {
+            let _ = std::fs::remove_file(&to);
+            println!("cargo:warning={name}: no shader model 6.10 compile (set DXC_6_10 to dxc 1.10 or newer)");
+            continue;
+        };
+        let made = std::fs::create_dir_all(&at)
+            .map_err(|e| e.to_string())
+            .and_then(|()| compile(&newer, path, &to, &profile.replace("_6_6", "_6_10")));
+        if let Err(e) = made {
             failed.push(e);
         }
     }

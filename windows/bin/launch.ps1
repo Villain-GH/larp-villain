@@ -97,6 +97,9 @@ if (-not (Test-Path $env:LARP_DATA_DIR) -and (Test-Path $oldData)) {
 $env:LARP_FRAME_RATE = $opt['frame_rate']
 $env:LARP_DLSS_PATH = Join-Path $bin 'dlss'
 $env:LARP_FSR_PATH = Join-Path $bin 'fsr'
+# GIMZZY 4.5.2 package defaults: no flicker on car bumpers and wheels with frame generation; shorter 16-bit float conversion, identical results.
+$env:LARP_SLFG_MATRICES = '1'
+$env:LARP_F16_NATIVE = '1'
 
 $logs = Join-Path $here 'logs'
 New-Item -ItemType Directory -Force $env:LARP_CACHE_DIR, $env:LARP_DATA_DIR, $logs | Out-Null

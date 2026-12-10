@@ -39,6 +39,33 @@ pub use menu::{BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RI
 /// layer's, for one of the layer's options).
 type Pick = Option<usize>;
 
+fn setting_with_hdr_steps(def: &'static Setting) -> &'static Setting {
+    use larp_game::settings::Choice;
+    let (start, end) = match def.key {
+        "hdr_paper_white" => (80, 2000),
+        "hdr_peak" => (200, 2000),
+        "hdr_full_frame" => (100, 2000),
+        "hdr_black_floor" => (0, 1000),
+        _ => return def,
+    };
+    let black_floor = def.key == "hdr_black_floor";
+    let is_switch = matches!(def.target, Target::Switch(..));
+    let choices: Vec<Choice> = (start..=end).enumerate().map(|(index, nits)| {
+        let text = if black_floor { format!("{:.4}", f64::from(nits) / 10_000.0) } else { nits.to_string() };
+        Choice {
+            text: Box::leak(text.into_boxed_str()),
+            value: if is_switch { index as f64 } else { f64::from(nits) },
+        }
+    }).collect();
+    let mut def = *def;
+    if let Target::Switch(var, _, default) = def.target {
+        let values: Vec<&'static str> = choices.iter().map(|choice| choice.text).collect();
+        def.target = Target::Switch(var, Box::leak(values.into_boxed_slice()), default);
+    }
+    def.choices = Box::leak(choices.into_boxed_slice());
+    Box::leak(Box::new(def))
+}
+
 struct Opt {
     def: &'static Setting,
     /// The file's value.
@@ -70,6 +97,9 @@ impl Opt {
     /// When a change takes effect in this run. One of the layer's own
     /// options does not go through the title's settings manager.
     fn when(&self, live: bool) -> When {
+        if matches!(self.def.key, "hdr_peak" | "hdr_full_frame" | "hdr_black_floor") {
+            return When::Start("the HDR display parameters are read once at startup");
+        }
         match self.def.when {
             When::Now | When::Reset if !live && self.def.target.in_block() => {
                 When::Start("no hook of the condition of the settings manager's update")
@@ -82,6 +112,11 @@ impl Opt {
     }
 
     fn text(&self, pick: Pick) -> String {
+        if pick.is_none() && self.running.is_none()
+            && let Some(value) = hdr_readout(self.def.target)
+        {
+            return format!("default ({value})");
+        }
         match pick {
             Some(i) => self.def.choices[i].text.to_owned(),
             None if let Some(ours) = self.def.target.layer_default() => format!("default ({ours})"),
@@ -182,13 +217,13 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v)),
         },
+        Target::HdrPaperWhite => text.trim().parse::<f64>().ok().filter(|v| (80.0..=2000.0).contains(v)),
         Target::Exposure => match text.trim() {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
         },
         // GIMZZY: 3.0 wrote "on" for keyboard icons.
         Target::KeyIcons if text.trim().eq_ignore_ascii_case("on") => Some(1.0),
-        Target::KeyIcons if text.trim().eq_ignore_ascii_case("off") => Some(0.0),
         // One of the option's own values, by its text.
         Target::Reflex | Target::RayTracing | Target::Graphics | Target::Fullscreen | Target::MfgUnlock | Target::MfgUnlocker | Target::MemorySaver | Target::Speckle | Target::Theme(_) | Target::TextureCache | Target::KeyIcons | Target::VehicleCamera | Target::FirstPerson | Target::Switch(..) => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
@@ -279,6 +314,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
+        Target::HdrPaperWhite => larp_gpu::hdr::set_paper_white(value.map(|nits| nits as f32)),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
@@ -288,7 +324,22 @@ fn ours(target: Target, value: Option<f64>) {
 
 /// How one of the layer's own options stands, where it can say: a line
 /// for the menu, empty with nothing to say.
+fn hdr_readout(target: Target) -> Option<String> {
+    use larp_gpu::hdr;
+    if !hdr::hdr_active() { return None; }
+    match target {
+        Target::HdrPaperWhite => Some(format!("{:.0} nits", hdr::paper_white())),
+        Target::Switch("LARP_HDR_MAX_NITS", ..) => Some(format!("{:.0} nits", hdr::display_info()?[1])),
+        Target::Switch("LARP_HDR_FULL_FRAME_NITS", ..) => Some(format!("{:.0} nits", hdr::display_info()?[2])),
+        Target::Switch("LARP_HDR_MIN_NITS", ..) => Some(format!("{:.4} nits", hdr::display_info()?[0])),
+        _ => None,
+    }
+}
+
 fn ours_status(target: Target) -> String {
+    if let Some(value) = hdr_readout(target) {
+        return format!("HDR in this session: {value}");
+    }
     match target {
         Target::MfgUnlock => larp_gpu::mfg_unlock::status(),
         Target::MfgUnlocker => larp_gpu::mfg_unlocker::status(),
@@ -297,6 +348,7 @@ fn ours_status(target: Target) -> String {
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
+        Target::HdrPaperWhite => String::new(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
@@ -342,6 +394,7 @@ pub fn load(path: PathBuf) {
     let file = file::File::parse(&text);
     let mut opts: Vec<Opt> = SETTINGS
         .iter()
+        .map(setting_with_hdr_steps)
         .map(|def| Opt {
             def,
             wanted: None,
@@ -627,6 +680,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Upscaler
             | Target::Sharpening
             | Target::Exposure
+            | Target::HdrPaperWhite
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::RayTracing
@@ -674,6 +728,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Upscaler
             | Target::Sharpening
             | Target::Exposure
+            | Target::HdrPaperWhite
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::RayTracing

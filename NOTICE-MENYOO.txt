@@ -1,0 +1,19 @@
+Menyoo DX12 (bin\dxgi.dll and bin\menyooStuff\)
+================================================
+
+bin\dxgi.dll and the folder bin\menyooStuff\ in this release are Menyoo DX12 v3.6.1 by joeplenty, MIT licence
+(LICENSE-MENYOO.txt in this release), taken unmodified from the project's release
+Menyoo-DX12-v3.6.1-Windows-x64.zip.
+
+  Project : https://github.com/joeplenty/menyoo-dx12
+  Release : https://github.com/joeplenty/menyoo-dx12/releases/tag/v3.6.1
+
+It is a mod menu drawn over the game (a DXGI proxy, loaded because it is named dxgi.dll): F7 opens and closes it
+(or RB + D-pad Down on a pad), F6 warps to the map waypoint, Ctrl + F7 reloads its config. Its settings are in
+bin\menyooStuff\menyooConfig.ini; its log is bin\menyooStuff\menyoo_proxy.log.
+
+To leave it out: delete bin\dxgi.dll (and bin\menyooStuff if you want the space back, about 75 MB). It is not needed by larp.
+The build in this release is the one that has both the trainer and the online co-op parts (the zip's default dxgi.dll);
+its own installer and updater (Install-Menyoo.cmd, Update-Menyoo.cmd) are not part of this release: to change the
+mode or update it, use its release zip, which works on this folder as it does on any game folder.
+On Linux, run-linux.sh asks Wine for the native dxgi.dll already (WINEDLLOVERRIDES dxgi=n).

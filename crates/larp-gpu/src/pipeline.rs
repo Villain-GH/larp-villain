@@ -1052,6 +1052,7 @@ mod created;
 /// `LARP_DRIVER_FILL`: the driver's cache filled with what the warm passes over.
 mod fill;
 pub(crate) mod host;
+mod roots;
 mod make;
 
 /// GIMZZY: the driver's version, for what a full warm was made with.

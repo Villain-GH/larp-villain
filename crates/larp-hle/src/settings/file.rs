@@ -208,7 +208,7 @@ pub(super) fn default_text() -> String {
 /// GIMZZY's own F10 choices: what a new settings.ini starts with. A file
 /// that exists is left as it is.
 const GIMZZY: &[(&str, &str)] = &[
-    ("frame_rate", "60"),
+    ("frame_rate", "30"),
     ("frame_generation", "2x"),
     ("reflex", "on"),
     ("motion_blur", "off"),
@@ -235,12 +235,18 @@ const GIMZZY: &[(&str, &str)] = &[
     ("lighting_quality", "medium"),
     ("lod_scale", "1"),
     ("tex_lod_scale_lod", "4"),
-    ("rt_local_shadows", "high"),
+    ("rt_local_shadows", "low"),
     ("rt_lod_light_shadows", "on"),
-    ("rt_dynamic_shadows", "on"),
-    ("shadow_soft_shadows", "high"),
+    ("rt_dynamic_shadows", "off"),
+    ("shadow_soft_shadows", "low"),
     ("volumetrics_raymarch_resolution_unclamped", "off"),
     ("manual_mip_bias", "-1"),
+    // V4.5.2
+    ("dlss_mfg_unlock", "off"),
+    ("first_person", "off"),
+    ("mouse_capture", "off"),
+    ("menu_background", "picture"),
+    ("menu_color", "magenta"),
 ];
 
 #[cfg(test)]

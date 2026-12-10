@@ -44,6 +44,7 @@ pub enum Target {
     FirstPerson,
     /// Live exposure brightness offset in EV (`larp_gpu::planes`): -2.0 to +2.0.
     Exposure,
+    HdrPaperWhite,
     /// The pictures frame generation makes to each of the title's frames
     /// (`larp_gpu::dlssfg`): 0 none, 1 to 3.
     FrameGeneration,
@@ -94,6 +95,7 @@ impl Target {
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
+            Target::HdrPaperWhite => Some("Windows SDR white"),
             Target::Reflex => Some("off; on with frame generation"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
@@ -125,6 +127,7 @@ impl Target {
             | Target::Upscaler
             | Target::Sharpening
             | Target::Exposure
+            | Target::HdrPaperWhite
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::RayTracing
@@ -606,6 +609,46 @@ pub const SETTINGS: &[Setting] = &[
         about: "HDR output on an HDR display with Windows HDR on. Takes effect at the next start.",
         target: Target::Switch("LARP_HDR", &["0", "1"], "off"),
         choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "hdr_paper_white",
+        page: Page::Extras,
+        label: "HDR UI white (nits)",
+        about: "Brightness of SDR menus and the interface in HDR. Updates while playing.",
+        target: Target::HdrPaperWhite,
+        choices: &[],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "hdr_peak",
+        page: Page::Extras,
+        label: "HDR peak (nits)",
+        about: "Peak brightness reported to the game. Default uses Windows. Takes effect at the next start.",
+        target: Target::Switch("LARP_HDR_MAX_NITS", &[], "display"),
+        choices: &[],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "hdr_full_frame",
+        page: Page::Extras,
+        label: "HDR full frame (nits)",
+        about: "Full-screen brightness reported to the game. Default uses Windows. Takes effect at the next start.",
+        target: Target::Switch("LARP_HDR_FULL_FRAME_NITS", &[], "display"),
+        choices: &[],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "hdr_black_floor",
+        page: Page::Extras,
+        label: "HDR black floor (nits)",
+        about: "Minimum display luminance reported to the game. Default uses Windows. Takes effect at the next start.",
+        target: Target::Switch("LARP_HDR_MIN_NITS", &[], "display"),
+        choices: &[],
         when: When::Now,
         env: None,
     },

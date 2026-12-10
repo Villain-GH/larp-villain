@@ -21,6 +21,9 @@ mod picture;
 
 pub use dial::{Dial, Kind, Level, Scale};
 
+/// Release shown by the in-game panels and their dialogs.
+pub const RELEASE_VERSION: &str = "V4.5.2";
+
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 

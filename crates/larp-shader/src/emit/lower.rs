@@ -5429,18 +5429,41 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, exact, zero, r)
     }
 
-    /// The high dword of a 32 × 32-bit product.
+    /// The high dword of a 32 × 32-bit product, in 32-bit arithmetic: the
+    /// four 16 × 16-bit partial products, their carries added up, exact for
+    /// every operand. NVIDIA's D3D12 driver 635.05 refuses every vertex and
+    /// mesh pipeline whose shader multiplies two variables as 64-bit integers
+    /// (`0x8007000E`), and takes the same shader with this product, and a
+    /// 64-bit product with a constant factor. Signed: the unsigned high dword
+    /// less `b` where `a` is negative and less `a` where `b` is.
     fn mul_hi(&mut self, a: V, b: V, signed: bool) -> V {
         let c = self.cur;
-        let i64t = self.s.m.int(64);
-        let ext = if signed { Cast::SExt } else { Cast::ZExt };
-        let a = self.s.m.cast(c, ext, a, i64t);
-        let b = self.s.m.cast(c, ext, b, i64t);
-        let m = self.s.m.bin(c, Bin::Mul, a, b);
-        let k32 = self.s.m.int_const(i64t, 32);
-        let hi = self.s.m.bin(c, Bin::LShr, m, k32);
-        self.s.flags |= flags::INT64;
-        self.s.m.cast(c, Cast::Trunc, hi, self.s.t.i32)
+        let (k16, low) = (self.s.m.i32(16), self.s.m.i32(0xFFFF));
+        let (al, ah) = (self.s.m.bin(c, Bin::And, a, low), self.s.m.bin(c, Bin::LShr, a, k16));
+        let (bl, bh) = (self.s.m.bin(c, Bin::And, b, low), self.s.m.bin(c, Bin::LShr, b, k16));
+        let ll = self.s.m.bin(c, Bin::Mul, al, bl);
+        let hl = self.s.m.bin(c, Bin::Mul, ah, bl);
+        let lh = self.s.m.bin(c, Bin::Mul, al, bh);
+        let hh = self.s.m.bin(c, Bin::Mul, ah, bh);
+        // At most 0xFFFF + 0xFFFF + 0xFFFE0001: no carry out of the dword.
+        let ll_hi = self.s.m.bin(c, Bin::LShr, ll, k16);
+        let hl_lo = self.s.m.bin(c, Bin::And, hl, low);
+        let cross = self.s.m.bin(c, Bin::Add, ll_hi, hl_lo);
+        let cross = self.s.m.bin(c, Bin::Add, cross, lh);
+        let hl_hi = self.s.m.bin(c, Bin::LShr, hl, k16);
+        let cross_hi = self.s.m.bin(c, Bin::LShr, cross, k16);
+        let hi = self.s.m.bin(c, Bin::Add, hh, hl_hi);
+        let hi = self.s.m.bin(c, Bin::Add, hi, cross_hi);
+        if !signed {
+            return hi;
+        }
+        let zero = self.s.m.i32(0);
+        let a_neg = self.s.m.cmp(c, pred::SLT, a, zero);
+        let b_neg = self.s.m.cmp(c, pred::SLT, b, zero);
+        let less_b = self.s.m.select(c, a_neg, b, zero);
+        let less_a = self.s.m.select(c, b_neg, a, zero);
+        let hi = self.s.m.bin(c, Bin::Sub, hi, less_b);
+        self.s.m.bin(c, Bin::Sub, hi, less_a)
     }
 
     /// `0 × anything = 0`, as in D3D9: the product of sources 0 and 1 of `inst`, `a`
@@ -8128,18 +8151,33 @@ impl<'a> Lower<'a> {
                     src32(self, 1)?
                 };
                 let r = self.s.m.bin(c, Bin::Add, a, b);
+                // SCC: the carry out for the unsigned form, the signed overflow for the
+                // signed ones (mythical a359ac1; it was left unset, and a program that read
+                // it was refused).
                 let carry = if name == "s_add_u32" {
                     Some(self.s.m.cmp(c, pred::IULT, r, a))
                 } else {
-                    None
+                    let x = self.s.m.bin(c, Bin::Xor, a, r);
+                    let y = self.s.m.bin(c, Bin::Xor, b, r);
+                    let both = self.s.m.bin(c, Bin::And, x, y);
+                    let zero = self.s.m.i32(0);
+                    Some(self.s.m.cmp(c, pred::SLT, both, zero))
                 };
                 (r, carry)
             }
             "s_sub_u32" | "s_sub_i32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
                 let r = self.s.m.bin(c, Bin::Sub, a, b);
-                let carry = (name == "s_sub_u32").then(|| self.s.m.cmp(c, pred::IULT, a, b));
-                (r, carry)
+                let carry = if name == "s_sub_u32" {
+                    self.s.m.cmp(c, pred::IULT, a, b)
+                } else {
+                    let x = self.s.m.bin(c, Bin::Xor, a, b);
+                    let y = self.s.m.bin(c, Bin::Xor, a, r);
+                    let both = self.s.m.bin(c, Bin::And, x, y);
+                    let zero = self.s.m.i32(0);
+                    self.s.m.cmp(c, pred::SLT, both, zero)
+                };
+                (r, Some(carry))
             }
             "s_addc_u32" | "s_subb_u32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
@@ -8794,7 +8832,7 @@ impl<'a> Lower<'a> {
         }
         // Measured: the entry is a view of the host's with a size.
         self.note_slot(&src);
-        let h = self.handle(site, &src, false, props)?;
+        let h = self.size_view_handle(site, first, &src, props, image.is_none())?;
         let c = self.cur;
         let i32t = self.s.t.i32;
         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
@@ -9170,6 +9208,26 @@ impl<'a> Lower<'a> {
                     && u.table_offset_dwords <= dword
             })
             .max_by_key(|u| u.table_offset_dwords)
+    }
+
+    /// AMD `amdxc64` (RX 9060 XT / 9070 / 9070 XT) crash fix (port of DexNom/VIctory PR 62 / Darner amd.rs):
+    /// `amdxc64` dereferences a null pointer (`0xC0000005` / `exit -1073741819`) during shader
+    /// compilation when a buffer's `getDimensions` size query shares a uniform heap handle with
+    /// the buffer's loads. Giving the size query its own non-uniform handle prevents merging.
+    fn size_view_handle(
+        &mut self,
+        site: Site,
+        first: u8,
+        src: &Source,
+        props: (u32, u32),
+        buffer: bool,
+    ) -> Result<V, Why> {
+        if !buffer || self.x.res.waterfall.loads.contains(&site) {
+            return self.handle(site, src, false, props);
+        }
+        let index = self.heap_index(site, first, false)?;
+        let index = self.listed(src, index, false, props);
+        Ok(self.s.heap_handle(self.cur, index, false, true, props))
     }
 
     /// A handle for the descriptor `src` read at `site`.

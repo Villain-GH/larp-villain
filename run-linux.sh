@@ -125,6 +125,8 @@ export WINEDLLOVERRIDES=$ov
 
 export LARP_CACHE_DIR=$(win "$STATE/cache") LARP_DATA_DIR=$(win "$STATE/data")
 export LARP_FRAME_RATE=${FRAME_RATE:-60}
+# GIMZZY 4.5.2 package defaults: no flicker on car bumpers and wheels with frame generation; shorter 16-bit float conversion, identical results.
+export LARP_SLFG_MATRICES=${LARP_SLFG_MATRICES:-1} LARP_F16_NATIVE=${LARP_F16_NATIVE:-1}
 export LARP_DLSS_PATH=$(win "$BIN/dlss") LARP_FSR_PATH=$(win "$BIN/fsr")
 
 a=(run "$(win "$GAME_DIR/game_scarlett_master.exe")" --execute)

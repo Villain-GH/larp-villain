@@ -154,7 +154,12 @@ pub fn run(
     #[cfg(feature = "diagnostics")]
     diagnostics();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
+    // Longest recording task first (harp's `subrender_order`): checked before `subrender` moves the
+    // title's arrays, hooked after.
+    crate::subrender_order::check(image.base());
     crate::subrender::recording_threads(&hash, image.base());
+    // SAFETY: the title's image, mapped; no title code runs yet.
+    unsafe { crate::subrender_order::install(image.base()) };
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
@@ -168,6 +173,9 @@ pub fn run(
     crate::hooks::reflex(&hash, image.base());
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
+    // From SAS CNF LARP 1.6 (larp-amd 4.6.1): no turn-rate limit on the
+    // camera's motion vectors (`LARP_TURN_LIMIT=1` keeps it); bytes compared first.
+    crate::hooks::turn_limit(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
     dlss(&hash, &image)?;
     crate::hooks::view_pool_free(&hash, image.base());
