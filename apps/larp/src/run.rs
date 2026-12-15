@@ -304,10 +304,23 @@ pub fn run(
         println!("first person: GIMZZY's own first-person view is off (View's fourth step is in)");
     }
     // Driving camera dynamics in first person, by Stygia (LARP_FP_DRIVECAM=0 leaves them out).
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(std::path::Path::to_path_buf))
+        .unwrap_or_default();
     // SAFETY: as above; the image stays mapped and nothing of it has run yet.
-    match unsafe { larp_loader::drivecam::install(image.base(), std::env::current_exe().ok().and_then(|e| e.parent().map(std::path::Path::to_path_buf)).unwrap_or_default()) } {
+    match unsafe { larp_loader::drivecam::install(image.base(), exe_dir.clone()) } {
         Some(larp_loader::drivecam::Hooked::Done) => println!("fp-drivecam: first-person driving camera by Stygia is in"),
         Some(other) => println!("fp-drivecam: not in ({other:?})"),
+        None => {}
+    }
+    // Gameplay camera FOV (fov.ini beside larp.exe, live-reloaded in-game; LARP_FOV=0 leaves it out).
+    // SAFETY: as above; the image stays mapped and nothing of it has run yet.
+    match unsafe { larp_loader::fov::install(image.base(), &exe_dir) } {
+        Some(larp_loader::fov::Hooked::Done(n)) => {
+            println!("fov: gameplay camera FOV active ({n}/3 cameras; edit fov.ini beside larp.exe)");
+        }
+        Some(other) => println!("fov: not in ({other:?})"),
         None => {}
     }
     // The settings' native upscaler: the title's own (TAA2) at render ratio 1.0.

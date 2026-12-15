@@ -16,11 +16,12 @@ mod config;
 mod game;
 mod hook;
 mod physics;
+mod probe;
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -28,7 +29,15 @@ use self::config::ConfigWatcher;
 use self::physics::{DriveCamState, Vec3, apply_offset};
 
 static TITLE_BASE: AtomicUsize = AtomicUsize::new(0);
+static LAST_FOV_SCALE: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static RUNTIME: OnceLock<Mutex<Runtime>> = OnceLock::new();
+
+/// Whether `fp-drivecam` v0.5.2 is currently applying a non-1.0 dynamic speed/accel/braking FOV
+/// scale, so `fov.rs` does not absorb dynamic FOV kicks into its first-person vehicle baseline.
+pub(crate) fn fov_scale_active() -> bool {
+    let s = f32::from_bits(LAST_FOV_SCALE.load(Ordering::Relaxed));
+    s.is_finite() && (s - 1.0).abs() > 1e-3
+}
 
 struct Runtime {
     config: ConfigWatcher,
@@ -54,7 +63,7 @@ pub enum Hooked {
     Failed(String),
 }
 
-unsafe extern "C" fn on_cam_finalize(cam: *mut u8) {
+unsafe extern "C" fn on_cam_finalize(cam: *mut u8, focal: *mut f32) {
     let base = TITLE_BASE.load(Ordering::Acquire);
     if base == 0 || !game::ptr_ok(cam as u64) {
         return;
@@ -75,6 +84,7 @@ unsafe extern "C" fn on_cam_finalize(cam: *mut u8) {
         rt.physics.reset();
         rt.last_frame = None;
         rt.last_game_ms = None;
+        LAST_FOV_SCALE.store(1.0f32.to_bits(), Ordering::Relaxed);
         return;
     }
 
@@ -82,6 +92,7 @@ unsafe extern "C" fn on_cam_finalize(cam: *mut u8) {
         rt.physics.reset();
         rt.last_frame = None;
         rt.last_game_ms = None;
+        LAST_FOV_SCALE.store(1.0f32.to_bits(), Ordering::Relaxed);
         return;
     };
     let veh_ptr = veh.ptr;
@@ -137,6 +148,7 @@ unsafe extern "C" fn on_cam_finalize(cam: *mut u8) {
         let aiming = veh.armed || (0.05..0.95).contains(&zoom_x);
 
         rt.physics.set_bike_peek_scale(veh.bike_peek_scale);
+        rt.physics.set_gearbox(veh.gearbox);
         let off = rt.physics.step(
             veh_ptr,
             veh_pose,
@@ -149,6 +161,13 @@ unsafe extern "C" fn on_cam_finalize(cam: *mut u8) {
             effective_wall,
             &cfg,
         );
+
+        let scale = rt.physics.fov_scale;
+        LAST_FOV_SCALE.store(scale.to_bits(), Ordering::Relaxed);
+        let lens = focal.read_unaligned();
+        if scale != 1.0 && lens.is_finite() && lens.abs() > 1e-3 {
+            focal.write_unaligned(lens / scale);
+        }
 
         if cfg.trace_csv {
             if rt.trace_out.is_none()
@@ -224,7 +243,7 @@ unsafe extern "C" fn on_cam_finalize(cam: *mut u8) {
             let vroll = (-veh_pose.right.z).clamp(-1.0, 1.0).asin().to_degrees();
             let croll = (-right.z).clamp(-1.0, 1.0).asin().to_degrees();
             log_line(format!(
-                "speed={:.1}m/s slip={:+.1}deg yaw={:+.1}deg pitch={:+.1}deg roll={:+.1}deg vp={:+.1} cp={:+.1} vr={:+.1} cr={:+.1} blend={:.2} aim={} zx={:.3} class={:?} vtype={} peek_scale={:.2}",
+                "speed={:.1}m/s slip={:+.1}deg yaw={:+.1}deg pitch={:+.1}deg roll={:+.1}deg vp={:+.1} cp={:+.1} vr={:+.1} cr={:+.1} blend={:.2} aim={} zx={:.3} class={:?} vtype={} peek_scale={:.2} fov_scale={:.3}",
                 rt.physics.last_speed_mps,
                 rt.physics.last_slip_deg,
                 rt.physics.last_yaw_deg,
@@ -240,6 +259,7 @@ unsafe extern "C" fn on_cam_finalize(cam: *mut u8) {
                 veh.class,
                 veh.veh_type,
                 veh.bike_peek_scale,
+                rt.physics.fov_scale,
             ));
         }
 
@@ -294,6 +314,10 @@ pub unsafe fn install(base: usize, dir: PathBuf) -> Option<Hooked> {
         trace_out: None,
         trace_rows: 0,
     }));
+    if !probe::install() {
+        tracing::warn!("fp-drivecam: fault handler registration failed");
+        return Some(Hooked::Failed("fault handler registration failed".to_owned()));
+    }
     let site = base + game::CAM_FINALIZE_CALL_SITE;
     let target = base + game::CAM_FINALIZE_CALL_TARGET;
     // SAFETY: the caller's; the hook checks the call's bytes before it writes.

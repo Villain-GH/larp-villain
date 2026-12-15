@@ -2,11 +2,17 @@
 
 # larp-villain
 
-The full larp build, built on **VODKA v0.5.1** by skuza (a GIMZZY-derived larp fork; source from [skuza-oss/vodka](https://github.com/skuza-oss/vodka) at `f57e5a4`), with first person, a first-person driving camera, a speedometer (round dial with NOS and fuel or charge bars), the Manual 6 gearbox with a clutch, mouse and keyboard play, Menyoo DX12 (a mod menu), Protagonist Swap, plus fixes for AMD cards. It is the exact tree that was built and played under Proton on AMD (RADV, RX 6900 XT) with the Wine host. Everything below the line is VODKA's README.
+The full larp build, built on **VODKA v0.5.1** by skuza (a GIMZZY-derived larp fork; source from [skuza-oss/vodka](https://github.com/skuza-oss/vodka) at `f57e5a4`), with first person, a first-person driving camera, per-camera gameplay FOV (`fov.ini`), a speedometer (round dial with NOS and fuel or charge bars), the Manual 6 gearbox with a clutch, mouse and keyboard play, Menyoo DX12 (a mod menu), Protagonist Swap, plus fixes for AMD cards. It is the exact tree that was built and played under Proton on AMD (RADV, RX 6900 XT) with the Wine host. Everything below the line is VODKA's README.
 
 ![The speedometer dial with the NOS and fuel bars](docs/speedometer-dial.png)
 
-## New in this version (0.7.0)
+## New in this version (0.8.0)
+
+- **Per-camera Gameplay FOV (`fov.ini`)**: independent 4-camera horizontal FOV (3P/1P on foot & in vehicles, `60`–`130` deg or `default`) beside `larp.exe`, reloading live in-game within 0.5 s without F10.
+- **`fp-drivecam` upgraded to v0.5.2** (Stygia, `622aef9`): gear-shift head response, dynamic speed/accel/braking FOV (composes cleanly with `fov.ini`), fixed wheelie peek side, and fault-safe reads.
+- **PengVIn companion mod (`Villain-FPS`)**: drop-in `villain_fps.so` for PengVIn (`mods/`) bringing Speedometer + Manual 6 + `fp-drivecam` v0.5.2 + live `villain_fps.ini` FOV to PengVIn.
+
+### Carried over from 0.7.0
 
 - **Built on VODKA v0.5.1** (skuza), merged with the mods above. From VODKA's changelog: much lower CPU cost a frame in the city (multi-threaded command lists, async compute, descriptor and heap fast paths), Intel XeSS 3.0.2 upscaling and frame generation, ultrawide built in (VI-Ultrawide by outcome, `LARP_ULTRAWIDE=1`), DualSense triggers and haptics, Draw Distance / Crowd / Traffic density options, an F9 performance overlay, white-cutscene and indoor sunlight fixes, and in 0.5.1 fixes for audio crackling and frame pacing. See `CHANGELOG.md` and `NOTICE-VODKA.txt`.
 - The first start compiles the shaders again (15 to 25 minutes on a fast PC). Needs Direct3D 12 Agility SDK **1.620.2** (VODKA's): `bin\D3D12` carries it.
@@ -14,7 +20,7 @@ The full larp build, built on **VODKA v0.5.1** by skuza (a GIMZZY-derived larp f
 - VODKA's own launcher (`vodka-launcher.exe`) is not part of this release: start with `series-x.cmd` as before (Linux: `run-linux.sh`). The program is still `bin\larp.exe`.
 - Upscaler setting: `xess` is 3 (VODKA's); `native` (the title's own upscaler at the full output size, no DLSS/FSR/XeSS) is 4. Frame generator: `off` is 4.
 - VODKA's own first person (F7) is switched off while ours (View's fourth step) is in. Menyoo also uses F7.
-- The mods are carried over unchanged: first person, the first-person driving camera (Stygia, fp-drivecam v0.5.0), Manual 6 with clutch (jackonick), the speaker-phone focus, the makeup fixes, the speedometer, Menyoo DX12 3.6.1, Protagonist Swap 2.1.
+- The mods are carried over and updated: first person, the first-person driving camera (Stygia, fp-drivecam v0.5.2), per-camera gameplay FOV (`fov.ini`), Manual 6 with clutch (jackonick), the speaker-phone focus, the makeup fixes, the speedometer, Menyoo DX12 3.6.1, Protagonist Swap 2.1.
 
 Not changed: in first person the camera is still limited in pitch on the phone, and at an ATM the camera stays in first person.
 
@@ -26,9 +32,27 @@ Each mod has a flag, an environment variable of the process that starts `larp.ex
 | Speedometer | unset or `LARP_SPEEDOMETER=mph`; `kmh` for km/h | `LARP_SPEEDOMETER=off` | on, mph |
 | Manual 6 gearbox (clutch: hold LB in manual) | unset: installed, starts automatic; B+X in game toggles manual; `LARP_MANUAL=1` starts in manual; `LARP_MANUAL_CLUTCH=<button>` moves the clutch | `LARP_MANUAL=0` (or `off`) removes the hook; `LARP_MANUAL_CLUTCH=off` removes only the clutch | on |
 | First-person driving camera (by Stygia) | unset: on once in a vehicle in first person; tune in `fp-drivecam.ini` | `LARP_FP_DRIVECAM=0` | on |
+| Gameplay camera FOV (4 cameras: 3P/1P on foot & in vehicles) | unset: hooks active; edit `fov.ini` beside `larp.exe` (reloads live within 0.5 s) | `LARP_FOV=0` (or `enabled = false` in `fov.ini`) | on (`default` = untouched) |
 | Mouse and keyboard (VODKA's: raw mouse aim, per-vehicle controls, key-cap prompts; F10 > Controls remaps, `bindings.ini`) | unset, or `LARP_MNK=1` | `LARP_MNK=0` | on |
 
 Speedometer options: `LARP_SPEEDOMETER_SCALE=1.3` (size multiplier), `LARP_SPEEDOMETER_LAYOUT=dial|man6` (round dial, or the Manual 6 box), `LARP_SPEEDOMETER_DEMO=1` (show it on foot with made-up values).
+
+### Gameplay camera FOV (`fov.ini`)
+
+No F10 menu needed: on first launch, `larp.exe` creates `fov.ini` beside itself (`bin\fov.ini` in a release zip). Edit any value in Notepad or any text editor and save — changes apply live in-game within 0.5 seconds.
+
+- Four independent cameras: `third_person_foot`, `third_person_vehicle`, `first_person_foot`, `first_person_vehicle`.
+- Values are **horizontal FOV in degrees at 16:9**: `default` (or `0`) leaves the game's own FOV untouched; `60` to `130` sets a custom hipfire FOV while aiming, scopes, sprint, and speed kicks scale proportionally.
+- **Suggested values** (also listed inside `fov.ini`):
+  - Game default: ~79° (third person on foot), ~84° (first person)
+  - Comfortable: `85`–`95` (third person), `90`–`105` (first person)
+  - Wide / PC feel: `95`–`105` (third person), `100`–`115` (first person)
+  - Ultrawide / max: `110`–`130`
+- Set `enabled = false` in `fov.ini` or `LARP_FOV=0` in the environment to disable all FOV overrides.
+
+### PengVIn support (Villain-FPS drop-in `.so`)
+
+If you play on **PengVIn** (native Linux Vulkan) instead of VODKA/LARP/GIMZZY, use the companion **Villain-FPS** drop-in mod (`villain_fps.so`): drop `villain_fps.so` into your PengVIn `mods/` folder. It brings the Speedometer (dial / `man6`), Manual 6 gearbox with clutch, `fp-drivecam` v0.5.2, and live-reloading 4-camera FOV (`villain_fps.ini`) to PengVIn while coexisting cleanly with PengVIn's built-in First Person and Pause Menu FOV.
 
 Other flags: `LARP_UPSCALER` and `LARP_FRAME_GENERATOR` are the F10 options (the frame generator defaults to `off`).
 
@@ -94,7 +118,7 @@ VODKA carries material from GIMZZY's larp build (GPL-3.0-or-later, see `NOTICE-G
 ## Credits
 
 - **First person** (View's fourth step, the apartment fix), the fix for blurry phone calls and the **speedometer**: this fork (Villain-GH).
-- **First-person driving camera**, and all its updates and fixes: **Stygia** ([fp-drivecam](https://github.com/reqlay/fp-drivecam), MIT, v0.5.0: now with brake-to-stop suspension rebound, side-slope camber leveling and a wheelie side-peek scaled to the bike's chassis; its licence is kept in `crates/larp-loader/src/drivecam/LICENSE-fp-drivecam`), reimplemented here with Stygia's permission.
+- **First-person driving camera**, and all its updates and fixes: **Stygia** ([fp-drivecam](https://github.com/reqlay/fp-drivecam), MIT, v0.5.2: brake-to-stop suspension rebound, side-slope camber leveling, wheelie side-peek, gear-shift head response, and dynamic speed/accel/braking FOV; its licence is kept in `crates/larp-loader/src/drivecam/LICENSE-fp-drivecam`), reimplemented here with Stygia's permission.
 - **Manual 6 gearbox**, its clutch and the gear and RPM reading the speedometer shows: **jackonick** ([jackonick/Manual-6](https://github.com/jackonick/Manual-6)), GPL-3.0-or-later.
 - **Menyoo DX12** (`bin\dxgi.dll` and `bin\menyooStuff` in the release): **joeplenty** ([menyoo-dx12](https://github.com/joeplenty/menyoo-dx12)), MIT.
 - **Protagonist Swap** (`bin\winmm.dll` in the release): **Sweet-Victory** ([protagonist-swap-mod](https://github.com/Sweet-Victory/protagonist-swap-mod)), GPL-3.0-or-later.

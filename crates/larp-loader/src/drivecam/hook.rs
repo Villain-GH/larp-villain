@@ -10,7 +10,8 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-pub type CamFinalizeCallback = unsafe extern "C" fn(cam: *mut u8);
+/// Receives the hooked call's `rsi` and the saved `xmm0` slot; a value written there reaches the original call.
+pub type CamFinalizeCallback = unsafe extern "C" fn(cam: *mut u8, xmm0: *mut f32);
 
 fn alloc_near(near: usize) -> Option<*mut u8> {
     const GRANULARITY: usize = 0x1_0000;
@@ -20,7 +21,7 @@ fn alloc_near(near: usize) -> Option<*mut u8> {
         let delta = step * GRANULARITY;
         for cand in [base.checked_sub(delta), base.checked_add(delta)] {
             let Some(addr) = cand else { continue };
-            if addr < 0x1000_0000 || addr >= 0x0000_7fff_f000_0000 {
+            if !(0x1000_0000..0x0000_7fff_f000_0000).contains(&addr) {
                 continue;
             }
             let p = unsafe { VirtualAlloc(addr as *const _, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
@@ -42,8 +43,8 @@ fn build_thunk(callback: usize, resume: usize) -> Vec<u8> {
         // movdqu [rsp + 0x20 + 0x10*x], xmmN
         c.extend([0xf3, 0x0f, 0x7f, 0x44 | (x << 3), 0x24, 0x20 + 0x10 * x]);
     }
-    // mov rcx, rsi
-    c.extend([0x48, 0x89, 0xf1]);
+    // mov rcx, rsi; lea rdx, [rsp + 0x20]
+    c.extend([0x48, 0x89, 0xf1, 0x48, 0x8d, 0x54, 0x24, 0x20]);
     // mov rax, callback; call rax
     c.extend([0x48, 0xb8]);
     c.extend((callback as u64).to_le_bytes());
@@ -104,3 +105,4 @@ pub unsafe fn install_call_hook(
     }
     Ok(())
 }
+

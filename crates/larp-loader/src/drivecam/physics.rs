@@ -3,7 +3,7 @@
 // Copyright (c) 2026 reqlay
 // SPDX-License-Identifier: MIT
 
-use super::config::DriveCamConfig;
+use super::config::{DriveCamConfig, PeekSide};
 use super::game::VehicleClass;
 
 const GRAVITY: f32 = 9.81;
@@ -27,6 +27,18 @@ const LANDING_DV_THRESH: f32 = 1.1;
 const LANDING_G_SPAN: f32 = 1.8;
 const IMPACT_LANDING_PITCH_SCALE: f32 = 0.65;
 const QUAD_BODY_SCALE: f32 = 1.6;
+// Head-on-neck pitch mode, about 1.9 Hz
+const GEAR_OMEGA: f32 = 12.0;
+const GEAR_REBOUND: f32 = 0.3;
+const GEAR_MIN_DRIVE_G: f32 = 0.05;
+const GEAR_MAX_DRIVE_G: f32 = 1.5;
+const GEAR_MIN_THROTTLE: f32 = 0.05;
+// The measured acceleration has caught up with the new gear by the end of the hold
+const GEAR_HOLD_SECS: f32 = 0.25;
+const GEAR_FADE_SECS: f32 = 0.3;
+const GEAR_SHIFT_MAX_SECS: f32 = 2.0;
+/// The title's first-person vehicle view at rest, vertical degrees.
+const FOV_BASE_DEG: f32 = 43.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Vec3 {
@@ -85,6 +97,31 @@ pub struct Pose {
     pub up: Vec3,
     pub pos: [f64; 3],
     pub sector: [i16; 2],
+}
+
+/// Holds one frame's gearbox state and engine speed.
+#[derive(Clone, Copy, Debug)]
+pub struct Gearbox {
+    pub gear: i32,
+    /// Gear being shifted into; equals `gear` outside a shift.
+    pub next: i32,
+    pub first: i32,
+    /// Driver throttle, 0..1; the gearbox holds it at 0 during a shift.
+    pub throttle: f32,
+    /// Engine angular velocity in rad/s.
+    pub engine_speed: f32,
+}
+
+/// Records the forward acceleration a gear change will produce and the drive it cut.
+#[derive(Clone, Copy, Debug)]
+struct GearShift {
+    expect_g: f32,
+    drive_g: f32,
+    /// Engine speed before the cut.
+    engine_speed: f32,
+    secs: f32,
+    /// Time since the new gear engaged.
+    engaged_secs: Option<f32>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -300,11 +337,22 @@ pub struct DriveCamState {
     lean_roll: Spring1D,
     bike_peek_side: f32,
     bike_peek_scale: f32,
+    ground_pitch_deg: Option<f32>,
     roll: Spring1D,
     shift_x: Spring1D,
     shift_y: Spring1D,
     shift_z: Spring1D,
     blend: Spring1D,
+    speed_fov: Spring1D,
+    accel_fov: Spring1D,
+    fov_gate: Spring1D,
+    gearbox: Option<Gearbox>,
+    prev_gearbox: Option<Gearbox>,
+    gear_shift: Option<GearShift>,
+    gear_shown: Spring1D,
+    gear_neck: ImpulseSpring1D,
+    /// Multiplier on the tangent of the half field of view; 1 leaves the title's view as it is.
+    pub fov_scale: f32,
     pub last_speed_mps: f32,
     pub last_slip_deg: f32,
     pub last_yaw_deg: f32,
@@ -348,11 +396,21 @@ impl Default for DriveCamState {
             lean_roll: Spring1D::default(),
             bike_peek_side: -1.0,
             bike_peek_scale: 1.0,
+            ground_pitch_deg: None,
             roll: Spring1D::default(),
             shift_x: Spring1D::default(),
             shift_y: Spring1D::default(),
             shift_z: Spring1D::default(),
             blend: Spring1D::default(),
+            speed_fov: Spring1D::default(),
+            accel_fov: Spring1D::default(),
+            fov_gate: Spring1D::default(),
+            gearbox: None,
+            prev_gearbox: None,
+            gear_shift: None,
+            gear_shown: Spring1D::default(),
+            gear_neck: ImpulseSpring1D::default(),
+            fov_scale: 1.0,
             last_speed_mps: 0.0,
             last_slip_deg: 0.0,
             last_yaw_deg: 0.0,
@@ -365,6 +423,76 @@ impl Default for DriveCamState {
 impl DriveCamState {
     pub fn set_bike_peek_scale(&mut self, scale: f32) {
         self.bike_peek_scale = if scale.is_finite() { scale.clamp(0.55, 1.00) } else { 1.0 };
+    }
+
+    pub fn set_gearbox(&mut self, gearbox: Option<Gearbox>) {
+        self.gearbox = gearbox;
+    }
+
+    /// Moves the head to the acceleration a gear change is about to produce, before the measured motion shows it.
+    /// Returns the head's lead over the g-force pitch and shift, in g of forward acceleration.
+    fn gear_lead_g(&mut self, a_fwd_g: f32, drive_g: f32, contact: f32, dt: f32, cfg: &DriveCamConfig) -> f32 {
+        // Tracks the acceleration the g-force pitch and shift springs currently show
+        let shown_g = self.gear_shown.step(a_fwd_g, cfg.gforce_smooth_secs, dt);
+        let now = self.gearbox.filter(|_| cfg.shift_jolt_enabled && contact > 0.0);
+        let prev = std::mem::replace(&mut self.prev_gearbox, now);
+
+        if let (Some(p), Some(g)) = (prev, now) {
+            let was_shifting = p.gear != p.next;
+            let shifting = g.gear != g.next;
+            if shifting && !was_shifting {
+                let forward = g.gear.min(g.next) >= g.first;
+                if forward && p.throttle > GEAR_MIN_THROTTLE && drive_g > GEAR_MIN_DRIVE_G {
+                    if self.gear_shift.is_none() {
+                        self.gear_neck = ImpulseSpring1D { val: shown_g, vel: 0.0 };
+                    }
+                    self.gear_shift = Some(GearShift {
+                        expect_g: a_fwd_g - drive_g,
+                        drive_g,
+                        engine_speed: p.engine_speed,
+                        secs: 0.0,
+                        engaged_secs: None,
+                    });
+                }
+            } else if was_shifting
+                && !shifting
+                && let Some(s) = self.gear_shift.as_mut()
+                && s.engaged_secs.is_none()
+            {
+                s.engaged_secs = Some(0.0);
+                if g.throttle > GEAR_MIN_THROTTLE && s.engine_speed > 1.0 {
+                    // Engine speed falls by the ratio step as the new gear engages, and wheel torque with it
+                    let ratio = (g.engine_speed / s.engine_speed).clamp(0.4, 1.6);
+                    s.expect_g += s.drive_g * ratio;
+                }
+            }
+        }
+
+        let Some(s) = self.gear_shift.as_mut() else {
+            return 0.0;
+        };
+        s.secs += dt;
+        if now.is_none() || s.secs > GEAR_SHIFT_MAX_SECS {
+            // Hands the head back to the measured motion through the fade rather than at once
+            s.expect_g = shown_g;
+            s.engaged_secs.get_or_insert(GEAR_HOLD_SECS);
+        }
+        if let Some(e) = s.engaged_secs.as_mut() {
+            *e += dt;
+        }
+        let hold = 1.0 - s.engaged_secs.map_or(0.0, |e| smoothstep(GEAR_HOLD_SECS, GEAR_HOLD_SECS + GEAR_FADE_SECS, e));
+        let target_g = s.expect_g * hold + shown_g * (1.0 - hold);
+        let neck = &mut self.gear_neck;
+        neck.val -= target_g;
+        neck.step_omega(GEAR_REBOUND, GEAR_OMEGA, dt);
+        neck.val += target_g;
+        let lead_g = neck.val - shown_g;
+        let settled = hold <= 0.0 && lead_g.abs() < 0.01;
+        if settled || s.secs > 2.0 * GEAR_SHIFT_MAX_SECS {
+            self.gear_shift = None;
+            return 0.0;
+        }
+        lead_g
     }
 
     pub fn reset(&mut self) {
@@ -399,11 +527,20 @@ impl DriveCamState {
         self.bike_peek_sy.reset();
         self.lean_roll.reset();
         self.bike_peek_side = -1.0;
+        self.ground_pitch_deg = None;
         self.roll.reset();
         self.shift_x.reset();
         self.shift_y.reset();
         self.shift_z.reset();
         self.blend.reset();
+        self.speed_fov.reset();
+        self.accel_fov.reset();
+        self.fov_gate.reset();
+        self.prev_gearbox = None;
+        self.gear_shift = None;
+        self.gear_shown.reset();
+        self.gear_neck.reset();
+        self.fov_scale = 1.0;
         self.last_speed_mps = 0.0;
         self.last_slip_deg = 0.0;
         self.last_yaw_deg = 0.0;
@@ -717,6 +854,17 @@ impl DriveCamState {
         };
 
         let body_scale = if class == VehicleClass::Quad { QUAD_BODY_SCALE } else { 1.0 };
+        let wheels_loaded = smoothstep(0.25, 0.65, self.accel_filt.z / GRAVITY + 1.0);
+        let crashing = self.impact_env_fwd.abs() > 0.05;
+        let contact = if crashing || self.impact_env_lat.abs() > 0.05 { 0.0 } else { wheels_loaded * upright };
+        // The engine also carries the climb, which measured acceleration leaves out; downhill coasting is the reverse
+        // Travel slope rather than body pitch, so a wheelie does not count as a climb
+        let speed_3d = self.vel_filt.len();
+        let climb = if speed_3d > 0.5 && v_fwd > 0.5 { self.vel_filt.z / speed_3d } else { veh.fwd.z };
+        let drive_g = (a_fwd_g + climb).clamp(0.0, GEAR_MAX_DRIVE_G) * contact;
+        let gear_lead = self.gear_lead_g(a_fwd_g, drive_g, contact, dt, cfg) * cfg.shift_jolt_scale * body_scale;
+        let gear_pitch_deg = gear_lead * cfg.brake_accel_pitch_deg_per_g;
+        let gear_sy = -gear_lead * cfg.brake_accel_shift_m_per_g;
         let eff_fwd_g = if is_aircraft { (a_fwd_g + veh.fwd.z).clamp(-2.5, 2.5) } else { a_fwd_g };
         let eff_right_g = if is_aircraft { (a_right_g + veh.right.z).clamp(-2.0, 2.0) } else { a_right_g };
         let veh_pitch_deg = veh.fwd.z.clamp(-0.98, 0.98).asin().to_degrees();
@@ -758,7 +906,19 @@ impl DriveCamState {
                 // world-vertical proper load stays ~1 g even during steep wheelies and drops to ~0 g in jumps
                 let grounded = smoothstep(0.25, 0.65, self.accel_filt.z / GRAVITY + 1.0);
                 let slope_weight = smoothstep(1.5, 4.0, v_fwd.abs()) * travel_align * grounded;
-                let rel_pitch_deg = veh_pitch_deg - travel_pitch_deg * slope_weight;
+                // Below riding speed the last known ground slope replaces travel slope, so a bike parked on a hill is not a wheelie
+                // The slope follows the bike's own pitch only while it is stopped and steady, which excludes wheelie launches
+                let parked = (1.0 - smoothstep(0.3, 1.0, planar_speed))
+                    * grounded
+                    * (1.0 - smoothstep(0.10, 0.25, self.pitch_rate_filt.abs()));
+                let ground_alpha = 1.0 - (-dt / 0.3).exp();
+                let mut ground_pitch_deg = self.ground_pitch_deg.unwrap_or(veh_pitch_deg);
+                ground_pitch_deg += (travel_pitch_deg - ground_pitch_deg) * ground_alpha * slope_weight;
+                ground_pitch_deg += (veh_pitch_deg - ground_pitch_deg) * ground_alpha * parked;
+                self.ground_pitch_deg = Some(ground_pitch_deg);
+                let rel_pitch_deg = veh_pitch_deg
+                    - travel_pitch_deg * slope_weight
+                    - ground_pitch_deg * (grounded - slope_weight);
 
                 let excess = (rel_pitch_deg.abs() - cfg.bike_horizon_deadzone_deg).max(0.0)
                     * rel_pitch_deg.signum();
@@ -778,14 +938,17 @@ impl DriveCamState {
                 let lean_sz = -lean_frac.abs() * cfg.bike_lean_drop_m;
 
                 let (peek_sx, peek_sy, peek_roll) = if class == VehicleClass::Motorbike {
-                    if rel_pitch_deg < 14.0 {
-                        if veh_lean_deg > 8.0 {
-                            self.bike_peek_side = 1.0;
-                        } else if veh_lean_deg < -8.0 {
-                            self.bike_peek_side = -1.0;
-                        } else if rel_pitch_deg < 6.0 && veh_lean_deg.abs() < 4.0 {
-                            self.bike_peek_side = -1.0;
+                    match cfg.bike_wheelie_peek_side {
+                        PeekSide::Left => self.bike_peek_side = -1.0,
+                        PeekSide::Right => self.bike_peek_side = 1.0,
+                        PeekSide::Lean if rel_pitch_deg < 14.0 => {
+                            if veh_lean_deg > 8.0 {
+                                self.bike_peek_side = 1.0;
+                            } else if veh_lean_deg < -8.0 || (rel_pitch_deg < 6.0 && veh_lean_deg.abs() < 4.0) {
+                                self.bike_peek_side = -1.0;
+                            }
                         }
+                        PeekSide::Lean => {}
                     }
                     let peek_mag = smoothstep(14.0, 32.0, rel_pitch_deg) * upright * grounded * self.bike_peek_scale;
                     (
@@ -892,6 +1055,23 @@ impl DriveCamState {
         let target_blend = if !active || aiming { 0.0 } else { freelook_keep };
 
         let blend = self.blend.step(target_blend, 0.09, blend_dt).clamp(0.0, 1.0);
+        let fov_allowed = active && !aiming && !is_aircraft;
+        let fov_gate = self.fov_gate.step(f32::from(u8::from(fov_allowed)), 0.25, blend_dt).clamp(0.0, 1.0);
+        let target_speed_fov = if cfg.speed_fov_enabled {
+            smoothstep(cfg.speed_fov_start_mps, cfg.speed_fov_full_mps, v_fwd) * cfg.speed_fov_deg
+        } else {
+            0.0
+        };
+        // Crashes read as huge decelerations, so they would snap the view narrow
+        let target_accel_fov = if cfg.accel_fov_enabled && !crashing {
+            let kick = (a_fwd_g * cfg.accel_fov_deg_per_g).clamp(-cfg.accel_fov_max_deg, cfg.accel_fov_max_deg);
+            if kick < 0.0 { kick * cfg.brake_fov_scale } else { kick }
+        } else {
+            0.0
+        };
+        let speed_fov_deg = self.speed_fov.step(target_speed_fov, cfg.speed_fov_smooth_secs, dt);
+        let accel_fov_deg = self.accel_fov.step(target_accel_fov, cfg.accel_fov_smooth_secs, dt);
+        self.fov_scale = fov_tan_scale((speed_fov_deg + accel_fov_deg) * fov_gate);
         let attacking_yaw = target_yaw_deg.abs() > self.yaw.val.abs()
             && (target_yaw_deg * self.yaw.val >= 0.0 || self.yaw.val.abs() < 1.0);
         let yaw_smooth = if attacking_yaw { cfg.yaw_attack_secs } else { cfg.yaw_release_secs };
@@ -912,7 +1092,7 @@ impl DriveCamState {
         let lean_sx = self.lean_sx.step(target_lean_sx, lean_smooth, dt);
         let peek_sy = self.bike_peek_sy.step(target_peek_sy, 0.14, dt);
         let lean_sz = self.lean_sz.step(target_lean_sz, lean_smooth, dt);
-        let total_pitch_deg = (pitch_deg + imp_pitch_deg)
+        let total_pitch_deg = (pitch_deg + imp_pitch_deg + gear_pitch_deg)
             .clamp(-(max_pitch + cfg.impact_pitch_deg), max_pitch + cfg.impact_pitch_deg)
             + bike_horizon_deg;
         let roll_deg = (self.roll.step(target_roll_deg, cfg.gforce_smooth_secs, dt) + imp_roll_deg)
@@ -922,7 +1102,7 @@ impl DriveCamState {
         let sx = (self.shift_x.step(target_sx, cfg.gforce_smooth_secs, dt) + imp_sx)
             .clamp(-(clamp_p + cfg.impact_side_shift_m), clamp_p + cfg.impact_side_shift_m)
             + lean_sx;
-        let sy = (self.shift_y.step(target_sy, cfg.gforce_smooth_secs, dt) + imp_sy)
+        let sy = (self.shift_y.step(target_sy, cfg.gforce_smooth_secs, dt) + imp_sy + gear_sy)
             .clamp(-(clamp_p + cfg.impact_rear_shift_m), clamp_p + cfg.impact_front_shift_m)
             + peek_sy;
         let sz = (self.shift_z.step(target_sz, cfg.gforce_smooth_secs, dt) + imp_sz)
@@ -977,6 +1157,13 @@ impl DriveCamState {
     fn current_offset(&self) -> Option<CameraOffset> {
         self.last_offset
     }
+}
+
+/// Returns the tangent multiplier that widens the title's first-person vehicle view by `extra_deg` vertical degrees.
+pub fn fov_tan_scale(extra_deg: f32) -> f32 {
+    let half_tan = |deg: f32| (deg.to_radians() / 2.0).tan();
+    let scale = half_tan((FOV_BASE_DEG + extra_deg).clamp(10.0, 120.0)) / half_tan(FOV_BASE_DEG);
+    if scale.is_finite() { scale } else { 1.0 }
 }
 
 pub fn apply_offset(
@@ -1368,6 +1555,84 @@ mod tests {
     }
 
     #[test]
+    fn bike_parked_or_stopping_on_slope_does_not_read_as_wheelie() {
+        let cfg = DriveCamConfig::default();
+        let dt = 0.025;
+        let slope_pose = |dist: f64, pitch_deg: f32| {
+            let (s, c) = pitch_deg.to_radians().sin_cos();
+            Pose {
+                right: Vec3::new(1.0, 0.0, 0.0),
+                fwd: Vec3::new(0.0, c, s),
+                up: Vec3::new(0.0, -s, c),
+                pos: [0.0, dist * c as f64, dist * s as f64],
+                sector: [0, 0],
+            }
+        };
+
+        // Spawned parked on a 15 deg slope
+        let mut st = DriveCamState::default();
+        let mut last = None;
+        for _ in 0..80 {
+            let p = slope_pose(0.0, 15.0);
+            last = st.step(0x9000_0000, p, p.right, p.fwd, VehicleClass::Motorbike, false, true, dt, dt, &cfg);
+        }
+        let parked = last.unwrap_or_default();
+        assert!(
+            parked.pitch_rad.to_degrees().abs() < 0.3 && parked.shift_local.x.abs() < 0.005,
+            "bike parked on 15 deg slope should not counter-pitch ({:.2}) or peek ({:.4})",
+            parked.pitch_rad.to_degrees(),
+            parked.shift_local.x
+        );
+
+        // Climbing the slope, braking to a stop, then standing still (brake pitch off to isolate the horizon term)
+        let cfg_no_brake = DriveCamConfig {
+            brake_accel_pitch_deg_per_g: 0.0,
+            brake_stop_rebound: 0.0,
+            ..cfg
+        };
+        let mut st = DriveCamState::default();
+        let (mut dist, mut v) = (0.0f64, 10.0f64);
+        let mut max_pitch = 0.0f32;
+        let mut max_peek = 0.0f32;
+        for i in 0..200 {
+            if i >= 40 {
+                v = (v - 5.0 * dt as f64).max(0.0);
+            }
+            dist += v * dt as f64;
+            let p = slope_pose(dist, 15.0);
+            let off = st.step(0x9000_1000, p, p.right, p.fwd, VehicleClass::Motorbike, false, true, dt, dt, &cfg_no_brake);
+            if i >= 30 {
+                let off = off.unwrap_or_default();
+                max_pitch = max_pitch.max(off.pitch_rad.to_degrees().abs());
+                max_peek = max_peek.max(off.shift_local.x.abs());
+            }
+        }
+        assert!(
+            max_pitch < 0.5 && max_peek < 0.005,
+            "stopping on 15 deg slope should not counter-pitch ({max_pitch:.2}) or peek ({max_peek:.4})"
+        );
+
+        // Wheelie launch from a standstill on flat ground still counter-pitches
+        let mut st = DriveCamState::default();
+        let (mut dist, mut v) = (0.0f64, 0.0f64);
+        let mut last = None;
+        for i in 0..80 {
+            let pitch = if i < 40 { 0.0 } else { (35.0 * (i - 40) as f32 / 12.0).min(35.0) };
+            if i >= 40 {
+                v += 4.0 * dt as f64;
+            }
+            dist += v * dt as f64;
+            let p = Pose { pos: [0.0, dist, 0.0], ..slope_pose(0.0, pitch) };
+            last = st.step(0x9000_2000, p, p.right, p.fwd, VehicleClass::Motorbike, false, true, dt, dt, &cfg);
+        }
+        let launch = last.expect("wheelie launch offset").pitch_rad.to_degrees();
+        assert!(
+            (-23.0..=-18.0).contains(&launch),
+            "standing wheelie launch should counter-pitch ~-21 deg, got {launch:.2}"
+        );
+    }
+
+    #[test]
     fn bike_cornering_counter_rolls_and_hangs_inside_turn() {
         let cfg = DriveCamConfig::default();
         let mut st = DriveCamState::default();
@@ -1421,6 +1686,67 @@ mod tests {
         let parked = parked_last.expect("parked tilted bicycle offset");
         assert!(parked.roll_rad.to_degrees() < -6.0, "parked bike should still level horizon, got {}", parked.roll_rad.to_degrees());
         assert!(parked.shift_local.x.abs() < 1e-4 && parked.shift_local.z.abs() < 1e-4, "parked kickstand tilt should not shift head: {:?}", parked.shift_local);
+    }
+
+    fn drive_straight(st: &mut DriveCamState, cfg: &DriveCamConfig, class: VehicleClass, aiming: bool, speeds: &[f32]) -> f32 {
+        let dt = 0.02;
+        let mut y = 0.0;
+        for &v in speeds {
+            y += f64::from(v * dt);
+            let p = identity_pose(0.0, y, 0.0);
+            st.step(0x5678_9999, p, p.right, p.fwd, class, aiming, true, dt, dt, cfg);
+        }
+        st.fov_scale
+    }
+
+    #[test]
+    fn speed_widens_and_braking_narrows_the_first_person_view() {
+        let cfg = DriveCamConfig { accel_fov_enabled: false, ..DriveCamConfig::default() };
+        let cruise = vec![70.0; 400];
+        let wide = drive_straight(&mut DriveCamState::default(), &cfg, VehicleClass::Car, false, &cruise);
+        assert!((wide - fov_tan_scale(cfg.speed_fov_deg)).abs() < 0.01, "full speed should widen by speed_fov_deg, got {wide}");
+        let slow = drive_straight(&mut DriveCamState::default(), &cfg, VehicleClass::Car, false, &vec![10.0; 400]);
+        assert!((slow - 1.0).abs() < 1e-3, "below speed_fov_start_mps the view is untouched, got {slow}");
+        let aimed = drive_straight(&mut DriveCamState::default(), &cfg, VehicleClass::Car, true, &cruise);
+        assert!((aimed - 1.0).abs() < 1e-3, "aiming leaves the view to the title, got {aimed}");
+        let flown = drive_straight(&mut DriveCamState::default(), &cfg, VehicleClass::Plane, false, &cruise);
+        assert!((flown - 1.0).abs() < 1e-3, "aircraft are left alone, got {flown}");
+
+        let cfg = DriveCamConfig { speed_fov_enabled: false, ..DriveCamConfig::default() };
+        let braking: Vec<f32> = (0..60).map(|i| 30.0 - i as f32 * 0.25).collect();
+        let narrow = drive_straight(&mut DriveCamState::default(), &cfg, VehicleClass::Car, false, &[vec![30.0; 100], braking.clone()].concat());
+        assert!(narrow < 0.97, "hard braking should narrow the view, got {narrow}");
+        let full = DriveCamConfig { brake_fov_scale: 1.0, ..cfg };
+        let unscaled = drive_straight(&mut DriveCamState::default(), &full, VehicleClass::Car, false, &[vec![30.0; 100], braking].concat());
+        let ratio = (1.0 - narrow) / (1.0 - unscaled);
+        assert!((ratio - cfg.brake_fov_scale).abs() < 0.03, "brake_fov_scale should scale the narrowing, got {ratio}");
+        let launch: Vec<f32> = (0..60).map(|i| 5.0 + i as f32 * 0.15).collect();
+        let pushed = drive_straight(&mut DriveCamState::default(), &cfg, VehicleClass::Car, false, &[vec![5.0; 100], launch].concat());
+        assert!(pushed > 1.02, "hard acceleration should widen the view, got {pushed}");
+        assert!(fov_tan_scale(cfg.accel_fov_max_deg) >= pushed, "the kick stays within accel_fov_max_deg");
+    }
+
+    #[test]
+    fn wheelie_peek_side_can_be_fixed_in_the_config() {
+        let cfg = DriveCamConfig { bike_wheelie_peek_side: PeekSide::Right, ..DriveCamConfig::default() };
+        let mut st = DriveCamState::default();
+        let dt = 0.025;
+        let (sp, cp) = 32.0f32.to_radians().sin_cos();
+        let mut y = 0.0;
+        let mut last = None;
+        for _ in 0..45 {
+            y += 14.0 * dt as f64;
+            let p = Pose {
+                right: Vec3::new(1.0, 0.0, 0.0),
+                fwd: Vec3::new(0.0, cp, sp),
+                up: Vec3::new(0.0, -sp, cp),
+                pos: [0.0, y, 0.0],
+                sector: [0, 0],
+            };
+            last = st.step(0x5678_3333, p, p.right, p.fwd, VehicleClass::Motorbike, false, true, dt, dt, &cfg);
+        }
+        let off = last.expect("motorbike wheelie peek offset");
+        assert!(off.shift_local.x > 0.20, "an upright wheelie should peek right when fixed right, got {}", off.shift_local.x);
     }
 
     #[test]
@@ -2031,7 +2357,7 @@ mod tests {
         let (mut jx, mut jy, mut jz) = (0.0f64, 0.0f64, 300.0f64);
         let (mut jvx, mut jvz) = (0.0f64, 0.0f64);
         for i in 0..45 {
-            if i >= 15 && i < 25 {
+            if (15..25).contains(&i) {
                 jvx += 35.0 * dt as f64;
                 jvz += 40.0 * dt as f64;
             }
@@ -2200,11 +2526,11 @@ mod tests {
         for _ in 0..120 {
             v = (v - 1.0 * GRAVITY as f64 * dt as f64).max(0.0);
             y += v * dt as f64;
-            if let Some(o) = st.step(50, pose_at(y), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), VehicleClass::Car, false, true, dt, dt, &cfg) {
-                if v < 0.8 {
-                    max_rebound_pitch = max_rebound_pitch.max(o.pitch_rad.to_degrees());
-                    min_rebound_sy = min_rebound_sy.min(o.shift_local.y);
-                }
+            if let Some(o) = st.step(50, pose_at(y), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), VehicleClass::Car, false, true, dt, dt, &cfg)
+                && v < 0.8
+            {
+                max_rebound_pitch = max_rebound_pitch.max(o.pitch_rad.to_degrees());
+                min_rebound_sy = min_rebound_sy.min(o.shift_local.y);
             }
         }
         assert!(max_rebound_pitch > 0.6, "hard brake-to-stop should rebound pitch upward, got {max_rebound_pitch:.2}");
@@ -2273,21 +2599,143 @@ mod tests {
                 pos: [x, y, 0.0],
                 sector: [0, 0],
             };
-            if let Some(o) = st.step(60, pose, right, fwd, VehicleClass::Car, false, true, dt, dt, &cfg) {
-                if i > 10 {
-                    assert_eq!(
-                        st.last_trace.impact_kick, 0.0,
-                        "swerve frame {i} should not fire a side-impact kick, got {:.2}",
-                        st.last_trace.impact_kick
-                    );
-                    assert!(
-                        o.shift_local.x.abs() <= cfg.max_pos_offset_m + 1e-4,
-                        "swerve frame {i} shift_x {:.4} exceeded max_pos_offset_m",
-                        o.shift_local.x
-                    );
-                }
+            if let Some(o) = st.step(60, pose, right, fwd, VehicleClass::Car, false, true, dt, dt, &cfg)
+                && i > 10
+            {
+                assert_eq!(
+                    st.last_trace.impact_kick, 0.0,
+                    "swerve frame {i} should not fire a side-impact kick, got {:.2}",
+                    st.last_trace.impact_kick
+                );
+                assert!(
+                    o.shift_local.x.abs() <= cfg.max_pos_offset_m + 1e-4,
+                    "swerve frame {i} shift_x {:.4} exceeded max_pos_offset_m",
+                    o.shift_local.x
+                );
             }
         }
+    }
+
+    fn gearbox(gear: i32, next: i32, throttle: f32, engine_speed: f32) -> Gearbox {
+        Gearbox { gear, next, first: 1, throttle, engine_speed }
+    }
+
+    /// Drives a car straight from 10 m/s through `frames` of acceleration and gearbox state.
+    /// Returns the pitch in degrees and the forward head shift of each frame.
+    fn drive_geared(cfg: &DriveCamConfig, frames: &[(f32, Gearbox)]) -> Vec<(f32, f32)> {
+        let mut st = DriveCamState::default();
+        let dt = 0.02;
+        let (mut y, mut v) = (0.0f64, 10.0f32);
+        frames
+            .iter()
+            .map(|&(accel, gb)| {
+                v += accel * dt;
+                y += f64::from(v * dt);
+                let p = identity_pose(0.0, y, 0.0);
+                st.set_gearbox(Some(gb));
+                st.step(0x4242_0000, p, p.right, p.fwd, VehicleClass::Car, false, true, dt, dt, cfg)
+                    .map_or((0.0, 0.0), |o| (o.pitch_rad.to_degrees(), o.shift_local.y))
+            })
+            .collect()
+    }
+
+    /// Returns the per-frame difference the shift jolt makes to pitch and forward shift.
+    fn gear_jolt_effect(frames: &[(f32, Gearbox)]) -> Vec<(f32, f32)> {
+        let on = DriveCamConfig::default();
+        let off = DriveCamConfig { shift_jolt_enabled: false, ..DriveCamConfig::default() };
+        drive_geared(&on, frames)
+            .into_iter()
+            .zip(drive_geared(&off, frames))
+            .map(|((p1, s1), (p0, s0))| (p1 - p0, s1 - s0))
+            .collect()
+    }
+
+    #[test]
+    fn upshift_under_power_nods_forward_then_pushes_back() {
+        let pull = 6.0;
+        let frames = [
+            vec![(pull, gearbox(2, 2, 1.0, 600.0)); 100],
+            vec![(0.0, gearbox(2, 3, 0.0, 600.0)); 20],
+            vec![(pull * 0.75, gearbox(3, 3, 1.0, 450.0)); 100],
+        ]
+        .concat();
+        let on = drive_geared(&DriveCamConfig::default(), &frames);
+        let off = drive_geared(&DriveCamConfig { shift_jolt_enabled: false, ..DriveCamConfig::default() }, &frames);
+        let pulling = on[99].0;
+        let pushed = off[219].0;
+
+        // 0.3 s into the cut the head has reached the unpowered pose, while the measured motion is still on its way
+        let (cut_on, cut_off) = (on[115], off[115]);
+        assert!(cut_on.0 < 0.1 * pulling, "the drive cut should nod the head forward, got {} of {pulling}", cut_on.0);
+        assert!(cut_off.0 > 0.2 * pulling, "without the jolt the head is still lagging, got {}", cut_off.0);
+        assert!(cut_on.1 > cut_off.1 + 0.004, "the head should move forward with the nod, got {} vs {}", cut_on.1, cut_off.1);
+
+        let back = on[130].0;
+        assert!(back > 0.8 * pushed && off[130].0 < 0.5 * pushed, "the new gear should push the head back at once, got {back}");
+        let peak = on[120..].iter().map(|o| o.0).fold(0.0, f32::max);
+        assert!(peak < pulling, "the higher gear pulls less than the lower one, got {peak} over {pulling}");
+
+        let settled = on[200..].iter().zip(&off[200..]).map(|(a, b)| (a.0 - b.0).abs()).fold(0.0, f32::max);
+        assert!(settled < 0.02, "the head should hand back to the measured motion, got {settled}");
+    }
+
+    #[test]
+    fn shifts_without_drive_leave_the_head_alone() {
+        let coasting = [
+            vec![(-0.5, gearbox(2, 2, 0.0, 400.0)); 100],
+            vec![(-0.5, gearbox(2, 3, 0.0, 400.0)); 15],
+            vec![(-0.5, gearbox(3, 3, 0.0, 300.0)); 50],
+        ]
+        .concat();
+        let hunting: Vec<_> = (0..200)
+            .map(|i| (0.0, if (i / 10) % 2 == 0 { gearbox(6, 6, 1.0, 650.0) } else { gearbox(6, 7, 0.0, 650.0) }))
+            .collect();
+        let out_of_reverse = [vec![(3.0, gearbox(0, 0, 1.0, 300.0)); 100], vec![(3.0, gearbox(0, 1, 0.0, 300.0)); 50]].concat();
+        for (name, frames) in [("coasting", coasting), ("hunting at top speed", hunting), ("reverse to first", out_of_reverse)] {
+            let peak = gear_jolt_effect(&frames).iter().map(|e| e.0.abs().max(e.1.abs() * 100.0)).fold(0.0, f32::max);
+            assert!(peak < 1e-4, "{name} should not jolt, got {peak}");
+        }
+    }
+
+    #[test]
+    fn wheelie_upshift_nods_no_deeper_than_on_flat_ground() {
+        let pull = 2.0;
+        let frames = [
+            vec![(pull, gearbox(2, 2, 1.0, 600.0)); 100],
+            vec![(0.0, gearbox(2, 3, 0.0, 600.0)); 20],
+            vec![(pull * 0.75, gearbox(3, 3, 1.0, 450.0)); 60],
+        ]
+        .concat();
+        let nod = |pitch_deg: f32, jolt: bool| -> Vec<f32> {
+            let cfg = DriveCamConfig { shift_jolt_enabled: jolt, ..DriveCamConfig::default() };
+            let (s, c) = pitch_deg.to_radians().sin_cos();
+            let mut st = DriveCamState::default();
+            let dt = 0.02;
+            let (mut y, mut v) = (0.0f64, 10.0f32);
+            frames
+                .iter()
+                .map(|&(accel, gb)| {
+                    v += accel * dt;
+                    y += f64::from(v * dt);
+                    let p = Pose {
+                        right: Vec3::new(1.0, 0.0, 0.0),
+                        fwd: Vec3::new(0.0, c, s),
+                        up: Vec3::new(0.0, -s, c),
+                        pos: [0.0, y, 0.0],
+                        sector: [0, 0],
+                    };
+                    st.set_gearbox(Some(gb));
+                    st.step(0x4242_1000, p, p.right, p.fwd, VehicleClass::Motorbike, false, true, dt, dt, &cfg)
+                        .map_or(0.0, |o| o.pitch_rad.to_degrees())
+                })
+                .collect()
+        };
+        let deepest = |pitch_deg: f32| {
+            nod(pitch_deg, true).iter().zip(nod(pitch_deg, false)).map(|(a, b)| a - b).fold(0.0, f32::min)
+        };
+        let (flat, wheelie) = (deepest(0.0), deepest(30.0));
+        assert!(flat < -0.05, "a flat upshift should nod, got {flat}");
+        assert!(wheelie > 1.3 * flat, "a wheelie is not a climb, so it should nod like flat ground: {wheelie} vs {flat}");
     }
 
     #[test]
@@ -2331,9 +2779,16 @@ mod tests {
         assert_eq!(cfg.impact_vertical_shift_m, 0.065);
         assert_eq!(cfg.impact_rebound, 0.5);
 
+        let gears = DriveCamConfig::parse("shift_jolt_enabled = off\nshift_jolt_scale = 0.6\nbrake_fov_scale = 0.5\n");
+        assert!(!gears.shift_jolt_enabled);
+        assert_eq!(gears.shift_jolt_scale, 0.6);
+        assert_eq!(gears.brake_fov_scale, 0.5);
+
         let clamped = DriveCamConfig::parse(
-            "brake_stop_rebound = 9.0\ncamber_roll_level = 9.0\naircraft_g_sink_m_per_g = 9.0\naircraft_look_strength = 9.0\naircraft_roll_inertia = 9.0\nplane_horizon_level = 9.0\nheli_horizon_level = 9.0\n",
+            "brake_stop_rebound = 9.0\ncamber_roll_level = 9.0\naircraft_g_sink_m_per_g = 9.0\naircraft_look_strength = 9.0\naircraft_roll_inertia = 9.0\nplane_horizon_level = 9.0\nheli_horizon_level = 9.0\nshift_jolt_scale = 9.0\nbrake_fov_scale = 9.0\n",
         );
+        assert_eq!(clamped.shift_jolt_scale, 3.0);
+        assert_eq!(clamped.brake_fov_scale, 2.0);
         assert_eq!(clamped.brake_stop_rebound, 1.0);
         assert_eq!(clamped.camber_roll_level, 0.6);
         assert_eq!(clamped.aircraft_g_sink_m_per_g, 0.05);

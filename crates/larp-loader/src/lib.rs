@@ -27,6 +27,7 @@ mod crash;
 mod detour;
 pub mod drivecam;
 pub mod first_person;
+pub mod fov;
 pub mod phone_focus;
 pub mod ps5_rumble;
 pub mod vehicle_notch;
