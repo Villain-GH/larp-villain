@@ -294,7 +294,7 @@ pub fn run(
     unsafe { larp_hle::manual_gearbox::install(image.base()) };
     // The player's car by the game's own word (shift taps were taken on foot beside a parked car).
     larp_hle::manual_gearbox::set_in_vehicle(larp_loader::drivecam::player_in_vehicle);
-    // First person as a fourth View step (LARP_FIRST_PERSON=1; off: the title is not touched).
+    // First person as a fourth View step (on unless LARP_FIRST_PERSON=0; off: the title is not touched).
     let size = image.info().size_of_image as usize;
     // SAFETY: the image stays mapped and nothing of it has run yet.
     if unsafe { larp_loader::first_person::apply_asked(image.base(), size) } == Some(larp_loader::first_person::Hooked::Done) {

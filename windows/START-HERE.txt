@@ -1,0 +1,33 @@
+VILLAIN-FPS FOR WINDOWS: SETUP IN THREE STEPS
+
+1. Extract the whole zip (right-click > Extract All) to a folder you own, as C:\Games\Villain-FPS.
+   Do not run anything from inside the zip, and not from Program Files.
+
+2. Double-click install.cmd. It asks for the game's folder (the one holding game_scarlett_master.exe:
+   drag that folder into the window and press Enter), downloads DLSS or FSR for your graphics card,
+   asks where the shader cache goes (several GB), and puts a "Villain-FPS (Series X)" shortcut on
+   the desktop. Run it again any time; it keeps what is already set.
+
+   Coming from larp-villain 0.7/0.8 or an earlier Villain-FPS? Use install.cmd from a command prompt
+   with -From and the old folder, as:  install.cmd -From D:\larp-villain-v0.8.0
+   It takes your game folder, fov.ini, fp-drivecam.ini, key bindings, DLSS/FSR files and shader cache.
+   Saves are in %APPDATA%\GimzzyLarp\data and are shared already.
+
+3. Start the game with the desktop shortcut (or series-x.cmd). The first start compiles shaders for
+   15 to 25 minutes, once.
+
+SETTINGS
+- options.ini (this folder): frame rate, and each mod on/off: first person, speedometer (mph, kmh,
+  off, dial or man6 look, size), Manual 6 gearbox, first-person driving camera, FOV, mouse and
+  keyboard, ultrawide. Read at each start.
+- bin\fov.ini: field of view per camera, live while playing (created at the first start).
+- bin\fp-drivecam.ini: driving camera tuning, live while playing.
+- F10 in the game: upscaler (DLSS/FSR/XeSS), frame generation, picture settings.
+
+IF SOMETHING GOES WRONG
+- logs\play.log in this folder holds what happened at the last start; attach it to a bug report.
+- "Windows protected your PC": More info > Run anyway (the files are not signed).
+- configure.cmd asks for the game folder again; change-cache.cmd moves the shader cache;
+  get-missing-files.cmd retries the DLSS/FSR download.
+
+Not for VODKA's or GIMZZY's own folders: this is a complete package; keep it in its own folder.

@@ -41,7 +41,7 @@ $files = @(
     @{ Group = 'amd'; Path = 'fsr\amd_fidelityfx_framegeneration_dx12.dll'; Sha = 'e6843252f58b0341a0d80f6a20bc0d840643ee95bc48c22cac08745344577bb6'; Mb = 29.7; CopyOf = $null }
 )
 
-if (-not (Test-Path (Join-Path $bin 'larp.exe'))) { throw "no larp.exe in $bin: keep this file in the package's bin folder" }
+if (-not (Test-Path (Join-Path $bin 'larp.exe'))) { throw "no larp.exe in ${bin}: keep this file in the package's bin folder" }
 
 if (-not $Only) {
     Write-Host 'Which files do you need?'

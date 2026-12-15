@@ -113,15 +113,15 @@ impl Units {
     }
 }
 
-/// The units `LARP_SPEEDOMETER` asks for; none: off.
+/// The units `LARP_SPEEDOMETER` asks for: mph unless it says `kmh`; none (off) for `0`, `false`, `no` or `off`.
 fn units() -> Option<Units> {
     static SET: OnceLock<Option<Units>> = OnceLock::new();
     *SET.get_or_init(|| {
         let set = std::env::var("LARP_SPEEDOMETER").unwrap_or_default();
         let units = match set.trim().to_ascii_lowercase().as_str() {
-            "1" | "mph" => Some(Units::Mph),
+            "0" | "false" | "no" | "off" => None,
             "kmh" => Some(Units::Kmh),
-            _ => None,
+            _ => Some(Units::Mph),
         };
         if let Some(units) = units {
             tracing::info!(?units, "speedometer on (LARP_SPEEDOMETER): drawn while in a vehicle");

@@ -6,6 +6,14 @@ The full larp build, built on **VODKA v0.5.1** by skuza (a GIMZZY-derived larp f
 
 ![The speedometer dial with the NOS and fuel bars](docs/speedometer-dial.png)
 
+## Install on Windows
+
+1. Extract the whole zip (right-click > Extract All) to a folder you own, as `C:\Games\Villain-FPS` (not Program Files, not inside the zip).
+2. Double-click **`install.cmd`**. It asks for the game's folder (drag it into the window), downloads DLSS or FSR for the graphics card it finds, asks where the shader cache goes, and puts a shortcut on the desktop. It can be run again at any time and keeps what is already set. Coming from an earlier larp-villain or Villain-FPS folder: `install.cmd -From D:\old-folder` takes its game folder, `fov.ini`, `fp-drivecam.ini`, key bindings, DLSS/FSR files and shader cache.
+3. Start with the desktop shortcut or `series-x.cmd`. The first start compiles shaders (15 to 25 minutes, once).
+
+Turn mods on or off, and pick mph/km/h or the speedometer look, in **`options.ini`** (read at each start). `START-HERE.txt` in the zip has the same steps.
+
 ## New in this version (0.8.0)
 
 - **Per-camera Gameplay FOV (`fov.ini`)**: independent 4-camera horizontal FOV (3P/1P on foot & in vehicles, `60`–`130` deg or `default`) beside `larp.exe`, reloading live in-game within 0.5 s without F10.
@@ -24,7 +32,7 @@ The full larp build, built on **VODKA v0.5.1** by skuza (a GIMZZY-derived larp f
 
 Not changed: in first person the camera is still limited in pitch on the phone, and at an ATM the camera stays in first person.
 
-Each mod has a flag, an environment variable of the process that starts `larp.exe`. All the mods are on by default; set the flag to turn one off.
+Each mod has a flag, an environment variable of the process that starts `larp.exe`. All the mods are on by default; set the flag to turn one off. On Windows, `series-x.cmd` sets these from `options.ini` and ignores the ones of the shell it starts in: change `options.ini` instead.
 
 | mod | on | off | default |
 | --- | --- | --- | --- |

@@ -2,7 +2,7 @@
 # series-x.cmd (the game sees an Xbox Series X) and series-s.cmd (which passes -SeriesS); both hand on
 # -Intro, which keeps the game's intro video.
 #
-# The game's folder is read from game-dir.txt (configure.cmd writes it), the frame-rate cap and the
+# The game's folder is read from game-dir.txt (configure.cmd writes it), the frame-rate cap, the mods' switches and the
 # stream budget from options.ini, both in the package's folder, at each launch. The log stays there too:
 # logs\play.log (written anew at each launch). The shader cache goes where configure.cmd asked (kept in
 # %APPDATA%\GimzzyLarp\cache-dir.txt, as in GIMZZY's package; change-cache.cmd asks again). The game's saves and settings are in
@@ -53,7 +53,7 @@ if ($ChooseCache) { exit 0 }
 
 
 $gameFile = Join-Path $here 'game-dir.txt'
-if (-not (Test-Path $gameFile)) { throw 'no game-dir.txt: run configure.cmd first' }
+if (-not (Test-Path $gameFile)) { throw 'no game-dir.txt: run install.cmd first' }
 $gameDir = (Get-Content $gameFile -TotalCount 1).Trim()
 $title = Join-Path $gameDir 'game_scarlett_master.exe'
 if (-not (Test-Path $title)) { throw "no game at ${title}: run configure.cmd again" }
@@ -61,6 +61,20 @@ if (-not (Test-Path $title)) { throw "no game at ${title}: run configure.cmd aga
 # options.ini: `key = value` lines, `;` starts a comment. A key left out keeps the value below.
 $ini = Join-Path $here 'options.ini'
 $opt = @{ frame_rate = '60'; stream_budget = 'default' }
+# The mods' switches: the values each takes, and the environment variable larp.exe reads for it.
+$mods = [ordered]@{
+    first_person       = @{ Env = 'LARP_FIRST_PERSON'; Values = @{ on = '1'; off = '0' } }
+    speedometer        = @{ Env = 'LARP_SPEEDOMETER'; Values = @{ mph = 'mph'; kmh = 'kmh'; off = 'off' } }
+    speedometer_layout = @{ Env = 'LARP_SPEEDOMETER_LAYOUT'; Values = @{ dial = 'dial'; man6 = 'man6' } }
+    manual_gearbox     = @{ Env = 'LARP_MANUAL'; Values = @{ auto = $null; manual = '1'; off = '0' } }
+    fp_drivecam        = @{ Env = 'LARP_FP_DRIVECAM'; Values = @{ on = '1'; off = '0' } }
+    fov                = @{ Env = 'LARP_FOV'; Values = @{ on = '1'; off = '0' } }
+    mouse_keyboard     = @{ Env = 'LARP_MNK'; Values = @{ on = '1'; off = '0' } }
+    ultrawide          = @{ Env = 'LARP_ULTRAWIDE'; Values = @{ on = '1'; off = '0' } }
+}
+$opt['first_person'] = 'on'; $opt['speedometer'] = 'mph'; $opt['speedometer_layout'] = 'dial'
+$opt['speedometer_scale'] = '1.0'; $opt['manual_gearbox'] = 'auto'; $opt['fp_drivecam'] = 'on'
+$opt['fov'] = 'on'; $opt['mouse_keyboard'] = 'on'; $opt['ultrawide'] = 'off'
 if (Test-Path $ini) {
     foreach ($line in Get-Content $ini) {
         $t = ($line -replace '[;#].*$', '').Trim()
@@ -75,6 +89,15 @@ if ($opt['frame_rate'] -notin '30', '40', '60') {
 }
 if ($opt['stream_budget'] -notmatch '^(default|[1-9][0-9]{0,6})$') {
     throw "${ini}: stream_budget is default or a number of MB (as 2000), not $($opt['stream_budget'])"
+}
+foreach ($k in $mods.Keys) {
+    if (-not $mods[$k].Values.ContainsKey($opt[$k])) {
+        throw "${ini}: $k is $(($mods[$k].Values.Keys | Sort-Object) -join ', '), not $($opt[$k])"
+    }
+}
+$scale = 0.0
+if (-not [double]::TryParse($opt['speedometer_scale'], [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$scale) -or $scale -le 0 -or $scale -gt 5) {
+    throw "${ini}: speedometer_scale is a number above 0 and up to 5 (as 1.3), not $($opt['speedometer_scale'])"
 }
 
 # Only these switches: none taken over from the shell this is started in.
@@ -95,6 +118,11 @@ if (-not (Test-Path $env:LARP_DATA_DIR) -and (Test-Path $oldData)) {
     Write-Host "saves: copied from $oldData to $($env:LARP_DATA_DIR)"
 }
 $env:LARP_FRAME_RATE = $opt['frame_rate']
+foreach ($k in $mods.Keys) {
+    $v = $mods[$k].Values[$opt[$k]]
+    if ($null -ne $v) { Set-Item "env:$($mods[$k].Env)" $v }
+}
+$env:LARP_SPEEDOMETER_SCALE = $scale.ToString([Globalization.CultureInfo]::InvariantCulture)
 $env:LARP_DLSS_PATH = Join-Path $bin 'dlss'
 $env:LARP_FSR_PATH = Join-Path $bin 'fsr'
 # GIMZZY 4.5.2 package defaults: no flicker on car bumpers and wheels with frame generation; shorter 16-bit float conversion, identical results.
@@ -112,6 +140,7 @@ $args_ += '--'
 if (-not $Intro) { $args_ += '-skipToIIS' }
 Write-Host "game: $title, as an Xbox Series $(if ($SeriesS) { 'S' } else { 'X' })"
 Write-Host "options.ini: $($opt['frame_rate']) frames a second, stream budget $($opt['stream_budget'])"
+Write-Host ("mods: " + (($mods.Keys | ForEach-Object { "$_ $($opt[$_])" }) -join ', ') + ", speedometer_scale $($opt['speedometer_scale'])")
 Write-Host "saves: $($env:LARP_DATA_DIR)"
 Write-Host "log:  $log"
 $p = Start-Process -FilePath (Join-Path $bin 'larp.exe') -ArgumentList $args_ -NoNewWindow -PassThru `
